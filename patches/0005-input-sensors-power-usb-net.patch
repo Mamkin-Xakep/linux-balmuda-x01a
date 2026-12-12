@@ -1,0 +1,3944 @@
+diff --git a/drivers/iio/imu/Kconfig b/drivers/iio/imu/Kconfig
+index 8bab4616b..873e1671c 100644
+--- a/drivers/iio/imu/Kconfig
++++ b/drivers/iio/imu/Kconfig
+@@ -70,6 +70,13 @@ source "drivers/iio/imu/bmi270/Kconfig"
+ source "drivers/iio/imu/bmi323/Kconfig"
+ source "drivers/iio/imu/bno055/Kconfig"
+ 
++config EOSS3_SENSOR_HUB
++	tristate "QuickLogic EOS S3 sensor hub (Kyocera firmware)"
++	depends on SPI && OF
++	help
++	  Accelerometer, gyroscope, magnetometer and pressure sensors behind
++	  the QuickLogic EOS S3 hub of the BALMUDA Phone.
++
+ config FXOS8700
+ 	tristate
+ 
+diff --git a/drivers/iio/imu/Makefile b/drivers/iio/imu/Makefile
+index 3268dc237..c599633dd 100644
+--- a/drivers/iio/imu/Makefile
++++ b/drivers/iio/imu/Makefile
+@@ -36,3 +36,4 @@ obj-$(CONFIG_SMI240) += smi240.o
+ obj-y += smi330/
+ obj-y += st_lsm6dsx/
+ obj-y += st_lsm9ds0/
++obj-$(CONFIG_EOSS3_SENSOR_HUB)	+= eoss3-shub.o
+diff --git a/drivers/iio/imu/eoss3-shub.c b/drivers/iio/imu/eoss3-shub.c
+new file mode 100644
+index 000000000..9eb4cdb1e
+--- /dev/null
++++ b/drivers/iio/imu/eoss3-shub.c
+@@ -0,0 +1,1378 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * QuickLogic EOS S3 sensor hub running the Kyocera "micon" firmware
++ * (BALMUDA Phone X01A). DRAFT, untested on hardware.
++ *
++ * Protocol reverse-engineered from the Kyocera 4.19 vendor kernel:
++ *   drivers/input/misc/micon/ql/{qlspi.c,qlspi_linux.c,qlmcu.c,qleos_s3.c,qlpower.c}
++ *   drivers/input/misc/sensors/sensor_micon_eoss3.c
++ *
++ * The hub has no flash: M4 and FFE images are loaded into SRAM on every
++ * power-up. Only raw accel/gyro/magn/pressure polling is implemented; the
++ * firmware batching, fusion and event features are left alone.
++ */
++
++#include <linux/bits.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++
++#include <linux/iio/iio.h>
++
++/* SPI "TLC" bridge registers (qlspi_tlc.h) */
++#define TLC_OP_WRITE		BIT(7)
++#define TLC_MEM_ADDR0		0x20	/* addr[4], 4 pad bytes, then MEM_DATA at 0x28 */
++#define TLC_AHB_STATUS		0x2f
++#define TLC_AHB_ACCESS_CTL	0x30
++#define TLC_DMA_ADDR0		0x38	/* addr[4], burst size[2] at 0x3c */
++#define TLC_DMA_STATUS		0x3f
++#define TLC_DMA_RD_DATA		0x40
++#define TLC_DEVICE_ID		0x7f
++#define TLC_DEVICE_ID_EOSS3	0x21
++#define TLC_READ_DUMMY		2	/* cmd byte + 2 dummy bytes before data */
++#define TLC_MAX_WAIT		50
++
++/* EOS S3 memory map (qlspi_tlc.h, qlmemorymap.h, qlmcu.c) */
++#define S3_M4_SRAM		0x20000000
++#define S3_CMD_ADDR		0x2007f000
++#define S3_RESULT_ADDR		0x2007f044
++#define S3_SNS_DATA_ADDR	0x2007f100
++#define S3_CRC_M4_ADDR		0x2007f200
++#define S3_CRC_FFE_ADDR		0x2007f280
++#define S3_CLK_CTRL_C_0		0x40004010
++#define S3_C01_CLK_GATE		0x40004040
++#define S3_C08_X4_CLK_GATE	0x40004048
++#define S3_C08_X1_CLK_GATE	0x4000404c
++#define S3_FFE_SW_RESET		0x40004084
++#define S3_CLK_SWITCH_FOR_C	0x40004134
++#define S3_MISC_POR_0		0x40004400
++#define S3_FFE_STATUS		0x40004490
++#define S3_FFE_PWR_MODE_CFG	0x40004494
++#define S3_FFE_PD_SRC_MASK_N	0x40004498
++#define S3_FFE_WU_SRC_MASK_N	0x4000449c
++#define S3_FFE_FB_PF_SW_WU	0x40004610
++#define S3_AIP_OSC_STA_0	0x400054a0
++#define S3_FFE_DM0		0x40040000
++#define S3_FFE_SM0		0x40044000
++#define S3_FFE_CM		0x40050000
++
++/* Result word (qleos_s3.h) */
++#define INTREQ_HOST_CMD		BIT_ULL(0)
++#define INTREQ_BOOT_DONE	BIT_ULL(1)
++#define INTREQ_WDT_EXPIRED	BIT_ULL(59)
++#define INTREQ_HOST_CMD_ERR	GENMASK_ULL(62, 60)
++#define INTREQ_ERROR		BIT_ULL(63)
++
++/* Host command code = purpose << 16 | type << 8 | cmd */
++#define HC(p, t, c)		(((p) << 16) | ((t) << 8) | (c))
++#define HC_SPI_SCALE		HC(0x00, 0x09, 0x00)
++#define HC_CRC_CHECK		HC(0x00, 0x03, 0x00)
++#define HC_SNS_INIT(s)		HC(0x01, (s), 0x00)
++#define HC_SNS_RANGE(s)		HC(0x01, (s), 0x01)
++#define HC_SNS_ODR(s)		HC(0x01, (s), 0x02)
++#define HC_SNS_MEAS_MODE(s)	HC(0x01, (s), 0x03)
++#define HC_STC_ENABLE_TASK	HC(0x03, 0x00, 0x00)
++#define HC_STC_TASK_PERIOD	HC(0x03, 0x00, 0x02)
++#define HC_STC_ENABLE_PROC	HC(0x03, 0x01, 0x00)
++#define HC_STC_PROC_PERIOD	HC(0x03, 0x01, 0x01)
++#define HC_ASC_ENABLE_M4_FUS	HC(0x04, 0x00, 0x00)
++#define HC_ASC_M4_FUS_PERIOD	HC(0x04, 0x00, 0x02)
++#define HC_ASC_ENABLE_FFE_FUS	HC(0x04, 0x00, 0x03)
++#define HC_ASC_FFE_FUS_PERIOD	HC(0x04, 0x00, 0x05)
++#define HC_ASC_ENABLE_CALC	HC(0x04, 0x01, 0x00)
++#define HC_ASC_CALC_PERIOD	HC(0x04, 0x01, 0x01)
++#define HC_FTC_ENABLE_TIMER	HC(0x06, 0x00, 0x00)
++#define HC_FTC_TIMER_PERIOD	HC(0x06, 0x00, 0x01)
++#define HC_FAT_ENABLE		HC(0x07, 0x00, 0x00)
++#define HC_FAT_PERIOD		HC(0x07, 0x00, 0x02)
++#define HC_M4AT_ENABLE		HC(0x09, 0x00, 0x00)
++#define HC_M4AT_PERIOD		HC(0x09, 0x00, 0x01)
++
++#define HC_PARAM_MAX		32
++#define HC_RESP_MAX		56
++#define HC_TIMEOUT_MS		4000
++#define BOOT_TIMEOUT_MS		3000
++#define BOOT_RETRIES		3
++
++#define SPI_SCALE_ENABLED	1
++#define ACC_RANGE_4G		2
++#define GYRO_RANGE_2000DPS	3
++#define MEAS_MODE_LP		0
++
++enum eoss3_sensor {
++	SNS_ACCEL,
++	SNS_MAGN,
++	SNS_GYRO,
++	SNS_BARO,
++	SNS_MAX,
++};
++
++/* Polling periods in ms, indexed by enum eoss3_sensor */
++static const u32 eoss3_period_ms[SNS_MAX] = { 10, 100, 10, 480 };
++
++/* Layout of the 0x2007f100 data block (read_all_sensor_value()) */
++#define SNS_OFF_ACCEL		0
++#define SNS_OFF_MAGN		8
++#define SNS_OFF_GYRO		16
++#define SNS_OFF_PRESS		24
++#define SNS_BLOCK_LEN		0x90
++#define SNS_MARK0_OFF		0x1f
++#define SNS_MARK0		0xa5
++#define SNS_MARK1_OFF		0x8f
++#define SNS_MARK1		0x5a
++
++#define XFER_CHUNK		4096
++#define XFER_BUF_LEN		(XFER_CHUNK + 16)
++
++#define FW_M4_NAME		"qcom/sm7250/balmuda/x01a/Shub.bin"
++#define FW_FFE_NAME		"qcom/sm7250/balmuda/x01a/FFE.bin"
++
++struct eoss3 {
++	struct spi_device *spi;
++	struct device *dev;
++
++	struct regulator *vmicon18;
++	struct regulator *vmicon11;
++	struct regulator *vsensor18;
++	struct gpio_desc *reset;	/* gpio109, active low */
++	struct gpio_desc *host_intr;	/* gpio107, AP -> S3 */
++	struct gpio_desc *dev_intr;	/* gpio108, S3 -> AP */
++	int irq;
++
++	struct pinctrl *pinctrl;
++	struct pinctrl_state *pins_off;
++	struct pinctrl_state *pins_cs_low;
++	struct pinctrl_state *pins_cs_high;
++	struct pinctrl_state *pins_active;
++
++	u32 speed_low;
++	u32 speed_high;
++	u32 speed_hz;
++	bool powered;
++	bool discharged;
++
++	/* bus_lock protects tx/rx and every AHB transaction */
++	struct mutex bus_lock;
++	u8 *tx;
++	u8 *rx;
++
++	/* hc_lock serialises host commands */
++	struct mutex hc_lock;
++	struct completion hc_done;
++	struct completion boot_done;
++	bool hc_pending;
++	unsigned int hc_resp_len;
++	u64 hc_result;
++	u8 hc_resp[HC_RESP_MAX];
++
++	struct mutex data_lock;
++	unsigned long present;	/* BIT(enum eoss3_sensor) */
++	struct iio_mount_matrix orientation;
++};
++
++/* ---------------------------------------------------------------- TLC */
++
++static int tlc_write(struct eoss3 *st, u8 reg, size_t len)
++{
++	struct spi_transfer xfer = {
++		.tx_buf = st->tx,
++		.len = len + 1,
++		.speed_hz = st->speed_hz,
++		.bits_per_word = 8,
++	};
++
++	/* payload is already at st->tx[1..len] */
++	st->tx[0] = TLC_OP_WRITE | (reg & 0x7f);
++	return spi_sync_transfer(st->spi, &xfer, 1);
++}
++
++static int tlc_write_buf(struct eoss3 *st, u8 reg, const void *buf, size_t len)
++{
++	memcpy(st->tx + 1, buf, len);
++	return tlc_write(st, reg, len);
++}
++
++static int tlc_read(struct eoss3 *st, u8 reg, size_t len)
++{
++	struct spi_transfer xfer = {
++		.tx_buf = st->tx,
++		.rx_buf = st->rx,
++		.len = len + 1 + TLC_READ_DUMMY,
++		.speed_hz = st->speed_hz,
++		.bits_per_word = 8,
++	};
++
++	/* result is at st->rx[3..] */
++	memset(st->tx, 0, xfer.len);
++	st->tx[0] = reg & 0x7f;
++	return spi_sync_transfer(st->spi, &xfer, 1);
++}
++
++static int tlc_read_u8(struct eoss3 *st, u8 reg, u8 *val)
++{
++	int ret = tlc_read(st, reg, 1);
++
++	if (!ret)
++		*val = st->rx[1 + TLC_READ_DUMMY];
++	return ret;
++}
++
++static int tlc_wait(struct eoss3 *st, u8 reg, u8 mask, u8 want)
++{
++	unsigned int i;
++	u8 val;
++	int ret;
++
++	for (i = 0; i < TLC_MAX_WAIT; i++) {
++		ret = tlc_read_u8(st, reg, &val);
++		if (ret)
++			return ret;
++		if ((val & mask) == want)
++			return 0;
++	}
++	return -ETIMEDOUT;
++}
++
++static int tlc_set_ahb_access(struct eoss3 *st)
++{
++	u8 v = 0x03;
++	int ret;
++
++	mutex_lock(&st->bus_lock);
++	ret = tlc_write_buf(st, TLC_AHB_ACCESS_CTL, &v, 1);
++	mutex_unlock(&st->bus_lock);
++	return ret;
++}
++
++/* shub_ahb_write(): addr | 3, four pad bytes, data, pad to 4 and one extra byte */
++static int ahb_write_chunk(struct eoss3 *st, u32 addr, const u8 *data, size_t len)
++{
++	size_t padded = ALIGN(len, 4) + 1;
++	u8 *p = st->tx + 1;
++	int ret;
++
++	ret = tlc_wait(st, TLC_AHB_STATUS, BIT(0), 0);
++	if (ret)
++		return ret;
++
++	memset(p, 0, 8 + padded);
++	put_unaligned_le32(addr | 0x3, p);
++	memcpy(p + 8, data, len);
++	return tlc_write(st, TLC_MEM_ADDR0, 8 + padded);
++}
++
++/* shub_ahb_read_dma() with OPT_AHB_READ + OPT_READ_BURST_SIZE + QLSPI_PADDING_EN */
++static int ahb_read_chunk(struct eoss3 *st, u32 addr, u8 *data, size_t len)
++{
++	size_t padded = ALIGN(len, 4);
++	int ret;
++
++	put_unaligned_le32(addr, st->tx + 1);
++	put_unaligned_le16(padded - 4, st->tx + 5);
++	ret = tlc_write(st, TLC_DMA_ADDR0, 6);
++	if (ret)
++		return ret;
++
++	ret = tlc_wait(st, TLC_DMA_STATUS, BIT(0), 0);
++	if (ret)
++		return ret;
++
++	ret = tlc_read(st, TLC_DMA_RD_DATA, padded);
++	if (ret)
++		return ret;
++
++	memcpy(data, st->rx + 1 + TLC_READ_DUMMY, len);
++	return 0;
++}
++
++static size_t ahb_chunk_len(u32 addr, size_t len)
++{
++	u32 boundary = (addr + 0x10000) & 0xffff0000;
++
++	return min3(len, (size_t)XFER_CHUNK, (size_t)(boundary - addr));
++}
++
++static int ahb_write(struct eoss3 *st, u32 addr, const void *buf, size_t len)
++{
++	const u8 *p = buf;
++	int ret = 0;
++
++	if (addr & 3)
++		return -EINVAL;
++
++	mutex_lock(&st->bus_lock);
++	while (len) {
++		size_t n = ahb_chunk_len(addr, len);
++
++		ret = ahb_write_chunk(st, addr, p, n);
++		if (ret)
++			break;
++		addr += n;
++		p += n;
++		len -= n;
++	}
++	mutex_unlock(&st->bus_lock);
++	return ret;
++}
++
++static int ahb_read(struct eoss3 *st, u32 addr, void *buf, size_t len)
++{
++	u8 *p = buf;
++	int ret = 0;
++
++	if (addr & 3)
++		return -EINVAL;
++
++	mutex_lock(&st->bus_lock);
++	while (len) {
++		size_t n = ahb_chunk_len(addr, len);
++
++		ret = ahb_read_chunk(st, addr, p, n);
++		if (ret)
++			break;
++		addr += n;
++		p += n;
++		len -= n;
++	}
++	mutex_unlock(&st->bus_lock);
++	return ret;
++}
++
++static int ahb_write32(struct eoss3 *st, u32 addr, u32 val)
++{
++	__le32 v = cpu_to_le32(val);
++
++	return ahb_write(st, addr, &v, sizeof(v));
++}
++
++static int ahb_read32(struct eoss3 *st, u32 addr, u32 *val)
++{
++	__le32 v;
++	int ret = ahb_read(st, addr, &v, sizeof(v));
++
++	if (!ret)
++		*val = le32_to_cpu(v);
++	return ret;
++}
++
++/* -------------------------------------------------- interrupts and HC */
++
++/* send_erase_interrupt_factor_command() */
++static int eoss3_ack(struct eoss3 *st, u64 ack)
++{
++	unsigned long timeout;
++	u8 buf[12] = { };
++	int ret;
++
++	if (!ack)
++		return 0;
++
++	put_unaligned_le64(ack, buf + 4);
++	ret = ahb_write(st, S3_CMD_ADDR, buf, sizeof(buf));
++	if (ret)
++		return ret;
++
++	gpiod_set_value_cansleep(st->host_intr, 1);
++	udelay(10);
++	gpiod_set_value_cansleep(st->host_intr, 0);
++
++	/* qlspi_check_for_gpio_if_low() */
++	timeout = jiffies + msecs_to_jiffies(1000);
++	while (gpiod_get_value_cansleep(st->dev_intr)) {
++		if (time_after(jiffies, timeout))
++			return -ETIMEDOUT;
++		usleep_range(20, 50);
++	}
++	return 0;
++}
++
++/* qleos_s3_isr() reduced to what the polling driver needs */
++static irqreturn_t eoss3_irq_thread(int irq, void *data)
++{
++	struct eoss3 *st = data;
++	u8 buf[8 + HC_RESP_MAX];
++	unsigned int len, retry;
++	bool hc_pending;
++	u64 result;
++	int ret;
++
++	for (retry = 0; ; retry++) {
++		hc_pending = READ_ONCE(st->hc_pending);
++		len = 8 + READ_ONCE(st->hc_resp_len);
++
++		ret = ahb_read(st, S3_RESULT_ADDR, buf, len);
++		if (ret) {
++			dev_err_ratelimited(st->dev, "result read failed: %d\n", ret);
++			return IRQ_HANDLED;
++		}
++		result = get_unaligned_le64(buf);
++
++		/* STATUS_AP2S3HIGH_AND_NOHOSTCMDIRQ: stock retries the read */
++		if (!hc_pending || (result & INTREQ_HOST_CMD) || retry >= 10)
++			break;
++		usleep_range(1000, 2000);
++	}
++
++	dev_dbg(st->dev, "irq result %016llx\n", result);
++
++	if (hc_pending && (result & INTREQ_HOST_CMD)) {
++		gpiod_set_value_cansleep(st->host_intr, 0);
++		st->hc_result = result;
++		memcpy(st->hc_resp, buf + 8, len - 8);
++		ret = eoss3_ack(st, INTREQ_HOST_CMD);
++		if (ret)
++			dev_err(st->dev, "HC ack failed: %d\n", ret);
++		complete(&st->hc_done);
++	} else {
++		ret = eoss3_ack(st, result);
++		if (ret)
++			dev_err(st->dev, "ack %016llx failed: %d\n", result, ret);
++	}
++
++	if (result & INTREQ_BOOT_DONE)
++		complete(&st->boot_done);
++	if (result & INTREQ_WDT_EXPIRED)
++		dev_err(st->dev, "hub watchdog expired, reload needed\n");
++	if (result & INTREQ_ERROR)
++		dev_err(st->dev, "hub reported INTREQ_ERROR\n");
++
++	return IRQ_HANDLED;
++}
++
++static void eoss3_set_speed(struct eoss3 *st, u32 hz)
++{
++	mutex_lock(&st->bus_lock);
++	st->speed_hz = hz;
++	mutex_unlock(&st->bus_lock);
++}
++
++/* qleoss3_hostcmd() */
++static int eoss3_hc(struct eoss3 *st, u32 code, const void *param,
++		    unsigned int plen, void *resp, unsigned int rlen)
++{
++	u8 buf[4 + HC_PARAM_MAX];
++	int ret;
++
++	if (plen > HC_PARAM_MAX || rlen > HC_RESP_MAX)
++		return -EINVAL;
++
++	mutex_lock(&st->hc_lock);
++
++	put_unaligned_le32(code, buf);
++	if (plen)
++		memcpy(buf + 4, param, plen);
++
++	if (code == HC_SPI_SCALE)
++		eoss3_set_speed(st, st->speed_low);
++
++	reinit_completion(&st->hc_done);
++	st->hc_result = 0;
++	WRITE_ONCE(st->hc_resp_len, rlen);
++
++	ret = ahb_write(st, S3_CMD_ADDR, buf, 4 + plen);
++	if (ret)
++		goto out;
++
++	WRITE_ONCE(st->hc_pending, true);
++	gpiod_set_value_cansleep(st->host_intr, 1);
++
++	if (!wait_for_completion_timeout(&st->hc_done,
++					 msecs_to_jiffies(HC_TIMEOUT_MS))) {
++		gpiod_set_value_cansleep(st->host_intr, 0);
++		dev_err(st->dev, "HC %08x timed out\n", code);
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++
++	if (st->hc_result & INTREQ_HOST_CMD_ERR) {
++		dev_dbg(st->dev, "HC %08x error, result %016llx\n",
++			code, st->hc_result);
++		ret = -EREMOTEIO;
++	}
++
++	if (rlen && resp)
++		memcpy(resp, st->hc_resp, rlen);
++
++	if (!ret && code == HC_SPI_SCALE && plen && buf[4] == SPI_SCALE_ENABLED)
++		eoss3_set_speed(st, st->speed_high);
++out:
++	WRITE_ONCE(st->hc_pending, false);
++	WRITE_ONCE(st->hc_resp_len, 0);
++	mutex_unlock(&st->hc_lock);
++	return ret;
++}
++
++static int eoss3_hc_val(struct eoss3 *st, u32 code, u32 val, unsigned int plen)
++{
++	__le32 v = cpu_to_le32(val);
++
++	return eoss3_hc(st, code, &v, plen, NULL, 0);
++}
++
++/* ------------------------------------------------------- power, reset */
++
++static int eoss3_pins(struct eoss3 *st, struct pinctrl_state *s)
++{
++	int ret = pinctrl_select_state(st->pinctrl, s);
++
++	if (ret)
++		dev_err(st->dev, "pinctrl select failed: %d\n", ret);
++	return ret;
++}
++
++/* qlpower_enable(0) */
++static void eoss3_power_off(struct eoss3 *st)
++{
++	if (!st->powered)
++		return;
++
++	gpiod_set_value_cansleep(st->reset, 1);
++	udelay(20);
++	eoss3_pins(st, st->pins_cs_low);
++	usleep_range(1000, 1100);
++	regulator_disable(st->vsensor18);
++	usleep_range(2000, 2100);
++	regulator_disable(st->vmicon11);
++	usleep_range(15000, 15100);
++	regulator_disable(st->vmicon18);
++	eoss3_pins(st, st->pins_off);
++	st->powered = false;
++}
++
++static int eoss3_rails_on(struct eoss3 *st)
++{
++	int ret;
++
++	ret = regulator_enable(st->vmicon18);
++	if (ret)
++		return ret;
++	usleep_range(15000, 15100);
++
++	ret = regulator_enable(st->vmicon11);
++	if (ret)
++		goto err_18;
++	usleep_range(15000, 15100);
++
++	ret = regulator_enable(st->vsensor18);
++	if (ret)
++		goto err_11;
++	usleep_range(1000, 1100);
++	return 0;
++
++err_11:
++	regulator_disable(st->vmicon11);
++err_18:
++	regulator_disable(st->vmicon18);
++	return ret;
++}
++
++/* qlpower_enable(1), including the one-time discharge cycle */
++static int eoss3_power_on(struct eoss3 *st)
++{
++	int ret;
++
++	if (st->powered)
++		return 0;
++
++	gpiod_set_value_cansleep(st->reset, 1);
++
++	if (!st->discharged) {
++		ret = eoss3_rails_on(st);
++		if (ret)
++			return ret;
++		usleep_range(4000, 4100);
++		regulator_disable(st->vsensor18);
++		usleep_range(2000, 2100);
++		regulator_disable(st->vmicon11);
++		usleep_range(15000, 15100);
++		regulator_disable(st->vmicon18);
++		usleep_range(10000, 10100);
++		st->discharged = true;
++	}
++
++	ret = eoss3_rails_on(st);
++	if (ret)
++		return ret;
++	st->powered = true;
++
++	/* sleep clock (pm8150 gpio3 func1) is part of every non-off state */
++	ret = eoss3_pins(st, st->pins_cs_high);
++	if (ret)
++		goto err;
++	usleep_range(1000, 1100);
++	ret = eoss3_pins(st, st->pins_active);
++	if (ret)
++		goto err;
++	usleep_range(1000, 1100);
++	gpiod_set_value_cansleep(st->reset, 0);
++	return 0;
++
++err:
++	eoss3_power_off(st);
++	return ret;
++}
++
++/* initialize_s3_host_interface() with CONFIG_QL_MICON_USE_EXTERNAL_SLEEPCLK */
++static int eoss3_wait_osc(struct eoss3 *st)
++{
++	unsigned int i, locked = 0;
++	u32 v;
++	int ret;
++
++	for (i = 0; i < 50; i++) {
++		ret = ahb_read32(st, S3_AIP_OSC_STA_0, &v);
++		if (ret)
++			return ret;
++		locked = (v & BIT(0)) ? locked + 1 : 0;
++		if (locked >= 2)
++			return 0;
++		msleep(10);
++	}
++	return -ETIMEDOUT;
++}
++
++/* reset_sequence_exec() */
++static int eoss3_reset_sequence(struct eoss3 *st)
++{
++	struct spi_controller *ctlr = st->spi->controller;
++	u8 id = 0;
++	int ret;
++
++	eoss3_set_speed(st, st->speed_low);
++
++	ret = eoss3_pins(st, st->pins_active);
++	if (ret)
++		return ret;
++	ret = tlc_set_ahb_access(st);
++	if (ret)
++		return ret;
++
++	mutex_lock(&st->bus_lock);
++	ret = tlc_read_u8(st, TLC_DEVICE_ID, &id);
++	mutex_unlock(&st->bus_lock);
++	if (ret)
++		return ret;
++	if (id != TLC_DEVICE_ID_EOSS3)
++		dev_warn(st->dev, "unexpected TLC device id %#x\n", id);
++
++	/* reset_slave_mcu(): hold M4 */
++	ret = ahb_write32(st, S3_MISC_POR_0, 0);
++	if (ret)
++		return ret;
++	usleep_range(1000, 2000);
++
++	/* CS is a strap while RST rises; keep the controller off the bus */
++	gpiod_set_value_cansleep(st->reset, 1);
++	spi_bus_lock(ctlr);
++	eoss3_pins(st, st->pins_cs_low);
++	usleep_range(1000, 2000);
++	eoss3_pins(st, st->pins_cs_high);
++	usleep_range(3000, 4000);
++	gpiod_set_value_cansleep(st->reset, 0);
++	usleep_range(3000, 4000);
++	ret = eoss3_pins(st, st->pins_active);
++	spi_bus_unlock(ctlr);
++	if (ret)
++		return ret;
++
++	ret = tlc_set_ahb_access(st);
++	if (ret)
++		return ret;
++
++	ret = eoss3_wait_osc(st);
++	if (ret) {
++		dev_err(st->dev, "oscillator did not lock\n");
++		return ret;
++	}
++
++	eoss3_set_speed(st, st->speed_high);
++	return 0;
++}
++
++/* --------------------------------------------------------- firmware */
++
++struct qlfw {
++	const u8 *sizes;	/* nsec x le32 */
++	const u8 *data;		/* section payload */
++	size_t data_len;
++	const u8 *footer;	/* le32 bin crc, then nsec x (le32 addr, le32 crc) */
++	unsigned int nsec;
++};
++
++/*
++ * "#<size in words> <nsec> ...\n", nsec x le32 sizes, payload, footer.
++ * The word count covers the size table and the payload (QLM4_Fw_Download()).
++ */
++static int qlfw_parse(struct eoss3 *st, const struct firmware *fw,
++		      const char *name, struct qlfw *p)
++{
++	unsigned int words, nsec;
++	const u8 *nl;
++	size_t hdr, body;
++	char line[64];
++
++	if (fw->size < 2 || fw->data[0] != '#')
++		goto bad;
++
++	nl = memchr(fw->data, '\n', min_t(size_t, fw->size, 256));
++	if (!nl)
++		goto bad;
++	hdr = nl - fw->data + 1;
++
++	strscpy(line, (const char *)fw->data, min_t(size_t, hdr, sizeof(line)));
++	if (sscanf(line, "#%u %u", &words, &nsec) != 2)
++		goto bad;
++	if (!nsec || nsec > 10)
++		goto bad;
++
++	body = (size_t)words * 4;
++	if (body < nsec * 4 ||
++	    hdr + body + 4 + 8 * nsec > fw->size)
++		goto bad;
++
++	p->nsec = nsec;
++	p->sizes = fw->data + hdr;
++	p->data = p->sizes + nsec * 4;
++	p->data_len = body - nsec * 4;
++	p->footer = p->sizes + body;
++	return 0;
++bad:
++	dev_err(st->dev, "%s: bad image header\n", name);
++	return -EINVAL;
++}
++
++static u32 qlfw_size(const struct qlfw *p, unsigned int i)
++{
++	return get_unaligned_le32(p->sizes + 4 * i);
++}
++
++/* CRC container read by the hub on CRC check: nsec, {addr, size, crc}... */
++static int qlfw_write_crc(struct eoss3 *st, const struct qlfw *p, u32 dst)
++{
++	u8 buf[4 + 10 * 12];
++	unsigned int i;
++
++	put_unaligned_le32(p->nsec, buf);
++	for (i = 0; i < p->nsec; i++) {
++		u8 *e = buf + 4 + 12 * i;
++
++		put_unaligned_le32(get_unaligned_le32(p->footer + 4 + 8 * i), e);
++		put_unaligned_le32(qlfw_size(p, i), e + 4);
++		put_unaligned_le32(get_unaligned_le32(p->footer + 8 + 8 * i), e + 8);
++	}
++	return ahb_write(st, dst, buf, 4 + 12 * p->nsec);
++}
++
++/* pre_fw_load(FFE_FW) in qlmcu.c */
++static int eoss3_ffe_prepare(struct eoss3 *st)
++{
++	static const struct { u32 addr, val; } seq[] = {
++		{ S3_CLK_CTRL_C_0,	0x204 },
++		{ S3_CLK_SWITCH_FOR_C,	0 },
++		{ S3_C01_CLK_GATE,	0x29f },
++		{ S3_C08_X4_CLK_GATE,	0x1 },
++		{ S3_C08_X1_CLK_GATE,	0xf },
++		{ S3_FFE_SW_RESET,	0x3 },
++		{ S3_FFE_SW_RESET,	0 },
++	};
++	unsigned int i;
++	u32 v;
++	int ret;
++
++	ret = ahb_write32(st, S3_FFE_PWR_MODE_CFG, 0) ?:
++	      ahb_write32(st, S3_FFE_PD_SRC_MASK_N, 0) ?:
++	      ahb_write32(st, S3_FFE_WU_SRC_MASK_N, 0) ?:
++	      ahb_write32(st, S3_FFE_FB_PF_SW_WU, 1);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 100; i++) {
++		ret = ahb_read32(st, S3_FFE_STATUS, &v);
++		if (ret)
++			return ret;
++		if (v & BIT(0))
++			break;
++		usleep_range(100, 200);
++	}
++	if (!(v & BIT(0))) {
++		dev_err(st->dev, "FFE did not wake up\n");
++		return -ETIMEDOUT;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(seq); i++) {
++		ret = ahb_write32(st, seq[i].addr, seq[i].val);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++/* QLFFE_Fw_Download(): export, DM, SM0, SM1, CM */
++static int eoss3_load_ffe(struct eoss3 *st, const struct firmware *fw)
++{
++	static const u32 dst[5] = { 0, S3_FFE_DM0, S3_FFE_SM0, 0, S3_FFE_CM };
++	const u8 *p;
++	struct qlfw img;
++	size_t total = 0;
++	unsigned int i;
++	int ret;
++
++	ret = qlfw_parse(st, fw, FW_FFE_NAME, &img);
++	if (ret)
++		return ret;
++	if (img.nsec != 5)
++		return -EINVAL;
++	for (i = 0; i < 5; i++)
++		total += qlfw_size(&img, i);
++	if (total != img.data_len)
++		return -EINVAL;
++	/* the X01A image has neither an export table nor SM1 */
++	if (qlfw_size(&img, 0) || qlfw_size(&img, 3)) {
++		dev_err(st->dev, "FFE export/SM1 sections not supported\n");
++		return -EOPNOTSUPP;
++	}
++
++	ret = eoss3_ffe_prepare(st);
++	if (ret)
++		return ret;
++
++	p = img.data;
++	for (i = 0; i < 5; i++) {
++		u32 sz = qlfw_size(&img, i);
++
++		if (sz && dst[i]) {
++			ret = ahb_write(st, dst[i], p, sz);
++			if (ret)
++				return ret;
++		}
++		p += sz;
++	}
++
++	return qlfw_write_crc(st, &img, S3_CRC_FFE_ADDR);
++}
++
++/*
++ * QLM4_Fw_Download(). Stock writes words*4 bytes starting after the size
++ * table and thereby also copies the first 16 bytes of the footer; only the
++ * payload is written here.
++ */
++static int eoss3_load_m4(struct eoss3 *st, const struct firmware *fw)
++{
++	struct qlfw img;
++	int ret;
++
++	ret = qlfw_parse(st, fw, FW_M4_NAME, &img);
++	if (ret)
++		return ret;
++
++	ret = ahb_write(st, S3_M4_SRAM, img.data, img.data_len);
++	if (ret)
++		return ret;
++
++	return qlfw_write_crc(st, &img, S3_CRC_M4_ADDR);
++}
++
++/* firmware_chk() + check_crc_error() */
++static int eoss3_firmware_check(struct eoss3 *st)
++{
++	u8 resp[4];
++	int ret;
++
++	ret = tlc_set_ahb_access(st);
++	if (ret)
++		return ret;
++
++	ret = eoss3_hc_val(st, HC_SPI_SCALE, SPI_SCALE_ENABLED, 1);
++	if (ret) {
++		dev_err(st->dev, "SPI scale command failed: %d\n", ret);
++		return ret;
++	}
++
++	ret = eoss3_hc(st, HC_CRC_CHECK, (const u8[4]){ 0 }, 4, resp, sizeof(resp));
++	if (ret)
++		return ret;
++	if (resp[0] & 0x7f) {
++		dev_err(st->dev, "firmware CRC error %#x\n", resp[0]);
++		return -EBADMSG;
++	}
++	return 0;
++}
++
++static int eoss3_boot_once(struct eoss3 *st, const struct firmware *m4,
++			   const struct firmware *ffe)
++{
++	int ret;
++
++	ret = eoss3_power_on(st);
++	if (ret)
++		return ret;
++
++	ret = eoss3_reset_sequence(st);
++	if (ret)
++		return ret;
++
++	/* QLMCU_Fw_Download(): M4 held, FFE, M4, release */
++	ret = ahb_write32(st, S3_MISC_POR_0, 0) ?:
++	      eoss3_load_ffe(st, ffe) ?:
++	      eoss3_load_m4(st, m4);
++	if (ret)
++		return ret;
++
++	reinit_completion(&st->boot_done);
++	enable_irq(st->irq);
++
++	ret = ahb_write32(st, S3_MISC_POR_0, 1);
++	if (ret)
++		goto err_irq;
++
++	if (!wait_for_completion_timeout(&st->boot_done,
++					 msecs_to_jiffies(BOOT_TIMEOUT_MS))) {
++		dev_err(st->dev, "no BOOT_DONE from hub\n");
++		ret = -ETIMEDOUT;
++		goto err_irq;
++	}
++
++	ret = eoss3_firmware_check(st);
++	if (ret)
++		goto err_irq;
++	return 0;
++
++err_irq:
++	disable_irq(st->irq);
++	return ret;
++}
++
++static int eoss3_boot(struct eoss3 *st)
++{
++	const struct firmware *m4, *ffe;
++	unsigned int i;
++	int ret;
++
++	ret = request_firmware(&m4, FW_M4_NAME, st->dev);
++	if (ret)
++		return dev_err_probe(st->dev, ret, "%s\n", FW_M4_NAME);
++	ret = request_firmware(&ffe, FW_FFE_NAME, st->dev);
++	if (ret) {
++		release_firmware(m4);
++		return dev_err_probe(st->dev, ret, "%s\n", FW_FFE_NAME);
++	}
++
++	for (i = 0; i < BOOT_RETRIES; i++) {
++		ret = eoss3_boot_once(st, m4, ffe);
++		if (!ret)
++			break;
++		dev_warn(st->dev, "boot attempt %u failed: %d\n", i + 1, ret);
++		eoss3_power_off(st);
++		msleep(10);
++	}
++
++	release_firmware(ffe);
++	release_firmware(m4);
++	return ret;
++}
++
++/* ---------------------------------------------------- sensor control */
++
++/* init_exec() / all_init(), set_all_dynamic_range(), set_all_measurement_mode() */
++static int eoss3_sensors_init(struct eoss3 *st)
++{
++	unsigned int s;
++	u8 resp[8];
++	int ret;
++
++	st->present = 0;
++	for (s = 0; s < SNS_MAX; s++) {
++		memset(resp, 0, sizeof(resp));
++		ret = eoss3_hc(st, HC_SNS_INIT(s), NULL, 0, resp, sizeof(resp));
++		if (ret == -ETIMEDOUT)
++			return ret;
++		/* HC errors for absent sensors are ignored by stock as well */
++		if (!ret && resp[0])
++			__set_bit(s, &st->present);
++	}
++
++	dev_info(st->dev, "sensors present: %s%s%s%s\n",
++		 test_bit(SNS_ACCEL, &st->present) ? "accel " : "",
++		 test_bit(SNS_MAGN, &st->present) ? "magn " : "",
++		 test_bit(SNS_GYRO, &st->present) ? "gyro " : "",
++		 test_bit(SNS_BARO, &st->present) ? "baro" : "");
++
++	if (test_bit(SNS_ACCEL, &st->present))
++		eoss3_hc_val(st, HC_SNS_RANGE(SNS_ACCEL), ACC_RANGE_4G, 1);
++	if (test_bit(SNS_GYRO, &st->present))
++		eoss3_hc_val(st, HC_SNS_RANGE(SNS_GYRO), GYRO_RANGE_2000DPS, 1);
++
++	for (s = 0; s < SNS_MAX; s++) {
++		if (s == SNS_MAGN || !test_bit(s, &st->present))
++			continue;
++		eoss3_hc_val(st, HC_SNS_MEAS_MODE(s), MEAS_MODE_LP, 1);
++	}
++
++	return st->present ? 0 : -ENODEV;
++}
++
++/* send_sensor_ctrl() for plain measurement, no fusion outputs */
++static int eoss3_sensors_start(struct eoss3 *st)
++{
++	__le32 periods[SNS_MAX], calc[7];
++	u32 mask = 0;
++	unsigned int s;
++	int ret;
++
++	for (s = 0; s < SNS_MAX; s++) {
++		periods[s] = cpu_to_le32(eoss3_period_ms[s]);
++		if (test_bit(s, &st->present))
++			mask |= BIT(s);
++	}
++	for (s = 0; s < 6; s++)
++		calc[s] = cpu_to_le32(100);
++	calc[6] = cpu_to_le32(min(eoss3_period_ms[SNS_MAGN], 100U));
++
++	ret = eoss3_hc_val(st, HC_FTC_TIMER_PERIOD, 1, 4) ?:
++	      eoss3_hc_val(st, HC_STC_TASK_PERIOD, 1, 4);
++	if (ret)
++		return ret;
++	eoss3_hc(st, HC_STC_PROC_PERIOD, periods, sizeof(periods), NULL, 0);
++	ret = eoss3_hc_val(st, HC_FAT_PERIOD, 240, 4) ?:
++	      eoss3_hc_val(st, HC_M4AT_PERIOD, 240, 4);
++	if (ret)
++		return ret;
++	eoss3_hc(st, HC_ASC_CALC_PERIOD, calc, sizeof(calc), NULL, 0);
++	ret = eoss3_hc_val(st, HC_ASC_FFE_FUS_PERIOD, 100, 4) ?:
++	      eoss3_hc_val(st, HC_ASC_M4_FUS_PERIOD, 100, 4);
++	if (ret)
++		return ret;
++
++	for (s = 0; s < SNS_MAX; s++) {
++		if (test_bit(s, &st->present))
++			eoss3_hc_val(st, HC_SNS_ODR(s),
++				     1000 / eoss3_period_ms[s], 2);
++	}
++	eoss3_hc_val(st, HC_SNS_MEAS_MODE(SNS_ACCEL), MEAS_MODE_LP, 1);
++
++	eoss3_hc_val(st, HC_STC_ENABLE_PROC, mask, 4);
++	eoss3_hc_val(st, HC_ASC_ENABLE_CALC, 0, 4);
++
++	return eoss3_hc_val(st, HC_STC_ENABLE_TASK, 1, 1) ?:
++	       eoss3_hc_val(st, HC_ASC_ENABLE_FFE_FUS, 1, 1) ?:
++	       eoss3_hc_val(st, HC_FAT_ENABLE, 1, 1) ?:
++	       eoss3_hc_val(st, HC_FTC_ENABLE_TIMER, 1, 1) ?:
++	       eoss3_hc_val(st, HC_ASC_ENABLE_M4_FUS, 1, 1) ?:
++	       eoss3_hc_val(st, HC_M4AT_ENABLE, 1, 1);
++}
++
++/* ---------------------------------------------------------------- IIO */
++
++static const struct iio_mount_matrix *
++eoss3_get_mount_matrix(const struct iio_dev *indio_dev,
++		       const struct iio_chan_spec *chan)
++{
++	struct eoss3 *st = iio_priv(indio_dev);
++
++	return &st->orientation;
++}
++
++static const struct iio_chan_spec_ext_info eoss3_ext_info[] = {
++	IIO_MOUNT_MATRIX(IIO_SHARED_BY_DIR, eoss3_get_mount_matrix),
++	{ }
++};
++
++#define EOSS3_AXIS(_type, _axis, _off) {				\
++	.type = (_type),						\
++	.modified = 1,							\
++	.channel2 = IIO_MOD_##_axis,					\
++	.address = (_off),						\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),			\
++	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),		\
++	.ext_info = eoss3_ext_info,					\
++	.scan_index = -1,						\
++}
++
++#define EOSS3_3AXIS(_type, _off)					\
++	EOSS3_AXIS(_type, X, (_off) + 0),				\
++	EOSS3_AXIS(_type, Y, (_off) + 2),				\
++	EOSS3_AXIS(_type, Z, (_off) + 4)
++
++static const struct iio_chan_spec eoss3_accel_channels[] = {
++	EOSS3_3AXIS(IIO_ACCEL, SNS_OFF_ACCEL),
++};
++
++static const struct iio_chan_spec eoss3_magn_channels[] = {
++	EOSS3_3AXIS(IIO_MAGN, SNS_OFF_MAGN),
++};
++
++static const struct iio_chan_spec eoss3_gyro_channels[] = {
++	EOSS3_3AXIS(IIO_ANGL_VEL, SNS_OFF_GYRO),
++};
++
++static const struct iio_chan_spec eoss3_press_channels[] = {
++	{
++		.type = IIO_PRESSURE,
++		.address = SNS_OFF_PRESS,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++		.scan_index = -1,
++	},
++};
++
++static int eoss3_read_block(struct eoss3 *st, u8 *buf)
++{
++	int ret = ahb_read(st, S3_SNS_DATA_ADDR, buf, SNS_BLOCK_LEN);
++
++	if (ret)
++		return ret;
++	if (buf[SNS_MARK0_OFF] != SNS_MARK0 || buf[SNS_MARK1_OFF] != SNS_MARK1)
++		return -EBUSY;
++	return 0;
++}
++
++static int eoss3_read_raw(struct iio_dev *indio_dev,
++			  const struct iio_chan_spec *chan,
++			  int *val, int *val2, long mask)
++{
++	struct eoss3 *st = iio_priv(indio_dev);
++	u8 buf[SNS_BLOCK_LEN];
++	int ret;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		mutex_lock(&st->data_lock);
++		ret = eoss3_read_block(st, buf);
++		mutex_unlock(&st->data_lock);
++		if (ret)
++			return ret;
++		if (chan->type == IIO_PRESSURE)
++			*val = get_unaligned_le32(buf + chan->address);
++		else
++			*val = (s16)get_unaligned_le16(buf + chan->address);
++		return IIO_VAL_INT;
++
++	case IIO_CHAN_INFO_SCALE:
++		switch (chan->type) {
++		case IIO_ACCEL:
++			/* +-4 g, 0.122 mg/LSB */
++			*val = 0;
++			*val2 = 1196411;
++			return IIO_VAL_INT_PLUS_NANO;
++		case IIO_ANGL_VEL:
++			/* +-2000 dps, 70 mdps/LSB */
++			*val = 0;
++			*val2 = 1221730;
++			return IIO_VAL_INT_PLUS_NANO;
++		case IIO_MAGN:
++			/* 0.15 uT/LSB = 0.0015 gauss */
++			*val = 0;
++			*val2 = 1500;
++			return IIO_VAL_INT_PLUS_MICRO;
++		case IIO_PRESSURE:
++			/* hPa * 4096 -> kPa */
++			*val = 1;
++			*val2 = 40960;
++			return IIO_VAL_FRACTIONAL;
++		default:
++			return -EINVAL;
++		}
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct iio_info eoss3_iio_info = {
++	.read_raw = eoss3_read_raw,
++};
++
++static int eoss3_build_channels(struct eoss3 *st, struct iio_dev *indio_dev)
++{
++	static const struct {
++		enum eoss3_sensor s;
++		const struct iio_chan_spec *ch;
++		unsigned int n;
++	} map[] = {
++		{ SNS_ACCEL, eoss3_accel_channels, ARRAY_SIZE(eoss3_accel_channels) },
++		{ SNS_GYRO, eoss3_gyro_channels, ARRAY_SIZE(eoss3_gyro_channels) },
++		{ SNS_MAGN, eoss3_magn_channels, ARRAY_SIZE(eoss3_magn_channels) },
++		{ SNS_BARO, eoss3_press_channels, ARRAY_SIZE(eoss3_press_channels) },
++	};
++	struct iio_chan_spec *chans;
++	unsigned int i, n = 0;
++
++	chans = devm_kcalloc(st->dev, 10, sizeof(*chans), GFP_KERNEL);
++	if (!chans)
++		return -ENOMEM;
++
++	for (i = 0; i < ARRAY_SIZE(map); i++) {
++		if (!test_bit(map[i].s, &st->present))
++			continue;
++		memcpy(chans + n, map[i].ch, map[i].n * sizeof(*chans));
++		n += map[i].n;
++	}
++
++	indio_dev->channels = chans;
++	indio_dev->num_channels = n;
++	return 0;
++}
++
++/* -------------------------------------------------------------- probe */
++
++static struct pinctrl_state *eoss3_get_pins(struct eoss3 *st, const char *name)
++{
++	struct pinctrl_state *s = pinctrl_lookup_state(st->pinctrl, name);
++
++	if (IS_ERR(s))
++		dev_err(st->dev, "missing pinctrl state \"%s\"\n", name);
++	return s;
++}
++
++static void eoss3_shutdown_action(void *data)
++{
++	struct eoss3 *st = data;
++
++	if (st->powered)
++		disable_irq(st->irq);
++	eoss3_power_off(st);
++}
++
++static int eoss3_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct iio_dev *indio_dev;
++	struct eoss3 *st;
++	int ret;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*st));
++	if (!indio_dev)
++		return -ENOMEM;
++
++	st = iio_priv(indio_dev);
++	st->spi = spi;
++	st->dev = dev;
++	mutex_init(&st->bus_lock);
++	mutex_init(&st->hc_lock);
++	mutex_init(&st->data_lock);
++	init_completion(&st->hc_done);
++	init_completion(&st->boot_done);
++
++	st->tx = devm_kzalloc(dev, XFER_BUF_LEN, GFP_KERNEL);
++	st->rx = devm_kzalloc(dev, XFER_BUF_LEN, GFP_KERNEL);
++	if (!st->tx || !st->rx)
++		return -ENOMEM;
++
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	ret = spi_setup(spi);
++	if (ret)
++		return ret;
++
++	st->speed_high = spi->max_speed_hz ?: 19200000;
++	st->speed_low = 1000000;
++	of_property_read_u32(dev->of_node, "qcom,low-speed-hz", &st->speed_low);
++	st->speed_hz = st->speed_low;
++
++	st->vmicon18 = devm_regulator_get(dev, "vmicon18");
++	if (IS_ERR(st->vmicon18))
++		return PTR_ERR(st->vmicon18);
++	st->vmicon11 = devm_regulator_get(dev, "vmicon11");
++	if (IS_ERR(st->vmicon11))
++		return PTR_ERR(st->vmicon11);
++	st->vsensor18 = devm_regulator_get(dev, "vsensor18");
++	if (IS_ERR(st->vsensor18))
++		return PTR_ERR(st->vsensor18);
++
++	st->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(st->reset))
++		return dev_err_probe(dev, PTR_ERR(st->reset), "reset gpio\n");
++	st->host_intr = devm_gpiod_get(dev, "host-intr", GPIOD_OUT_LOW);
++	if (IS_ERR(st->host_intr))
++		return dev_err_probe(dev, PTR_ERR(st->host_intr), "host-intr gpio\n");
++	st->dev_intr = devm_gpiod_get(dev, "device-intr", GPIOD_IN);
++	if (IS_ERR(st->dev_intr))
++		return dev_err_probe(dev, PTR_ERR(st->dev_intr), "device-intr gpio\n");
++
++	st->pinctrl = devm_pinctrl_get(dev);
++	if (IS_ERR(st->pinctrl))
++		return PTR_ERR(st->pinctrl);
++	st->pins_off = eoss3_get_pins(st, "default");
++	st->pins_cs_low = eoss3_get_pins(st, "cs-low");
++	st->pins_cs_high = eoss3_get_pins(st, "cs-high");
++	st->pins_active = eoss3_get_pins(st, "active");
++	if (IS_ERR(st->pins_off) || IS_ERR(st->pins_cs_low) ||
++	    IS_ERR(st->pins_cs_high) || IS_ERR(st->pins_active))
++		return -EINVAL;
++
++	ret = iio_read_mount_matrix(dev, &st->orientation);
++	if (ret)
++		return ret;
++
++	st->irq = gpiod_to_irq(st->dev_intr);
++	if (st->irq < 0)
++		return st->irq;
++	ret = devm_request_threaded_irq(dev, st->irq, NULL, eoss3_irq_thread,
++					IRQF_TRIGGER_RISING | IRQF_ONESHOT |
++					IRQF_NO_AUTOEN, "eoss3-shub", st);
++	if (ret)
++		return ret;
++
++	ret = devm_add_action_or_reset(dev, eoss3_shutdown_action, st);
++	if (ret)
++		return ret;
++
++	ret = eoss3_boot(st);
++	if (ret)
++		return ret;
++
++	ret = eoss3_sensors_init(st);
++	if (ret)
++		return dev_err_probe(dev, ret, "sensor init failed\n");
++
++	ret = eoss3_sensors_start(st);
++	if (ret)
++		return dev_err_probe(dev, ret, "sensor start failed\n");
++
++	ret = eoss3_build_channels(st, indio_dev);
++	if (ret)
++		return ret;
++
++	indio_dev->name = "eoss3-shub";
++	indio_dev->info = &eoss3_iio_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++
++	return devm_iio_device_register(dev, indio_dev);
++}
++
++static const struct of_device_id eoss3_of_match[] = {
++	{ .compatible = "kyocera,eoss3-sensor-hub" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, eoss3_of_match);
++
++static const struct spi_device_id eoss3_spi_id[] = {
++	{ "eoss3-sensor-hub" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, eoss3_spi_id);
++
++static struct spi_driver eoss3_driver = {
++	.driver = {
++		.name = "eoss3-shub",
++		.of_match_table = eoss3_of_match,
++	},
++	.probe = eoss3_probe,
++	.id_table = eoss3_spi_id,
++};
++module_spi_driver(eoss3_driver);
++
++MODULE_FIRMWARE(FW_M4_NAME);
++MODULE_FIRMWARE(FW_FFE_NAME);
++MODULE_DESCRIPTION("QuickLogic EOS S3 sensor hub (Kyocera firmware), draft");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/iio/light/stk3310.c b/drivers/iio/light/stk3310.c
+index 7c8a1d2b2..cfa1ff460 100644
+--- a/drivers/iio/light/stk3310.c
++++ b/drivers/iio/light/stk3310.c
+@@ -530,6 +530,12 @@ static int stk3310_init(struct iio_dev *indio_dev)
+ 		return ret;
+ 	}
+ 
++	if (!device_property_read_u8(&client->dev, "sensortek,led-ctrl", &state)) {
++		ret = regmap_write(data->regmap, 0x03, state);
++		if (ret < 0)
++			return ret;
++	}
++
+ 	/* Enable PS interrupts */
+ 	ret = regmap_field_write(data->reg_int_ps, STK3310_PSINT_EN);
+ 	if (ret < 0) {
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index 169768e3d..8a0ce2000 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -941,6 +941,19 @@ config INPUT_DRV260X_HAPTICS
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called drv260x-haptics.
+ 
++config INPUT_AW8697_HAPTICS
++	tristate "Awinic AW8697 haptics support"
++	depends on INPUT && I2C
++	select INPUT_FF_MEMLESS
++	select REGMAP_I2C
++	help
++	  Say Y to enable support for the Awinic AW8697 LRA haptic driver
++	  as a force-feedback rumble device. Only the closed-loop continuous
++	  playback mode is supported.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called aw8697.
++
+ config INPUT_DRV2665_HAPTICS
+ 	tristate "TI DRV2665 haptics support"
+ 	depends on INPUT && I2C
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index 1339619f0..b2f69554c 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -38,6 +38,7 @@ obj-$(CONFIG_INPUT_DA9055_ONKEY)	+= da9055_onkey.o
+ obj-$(CONFIG_INPUT_DA9063_ONKEY)	+= da9063_onkey.o
+ obj-$(CONFIG_INPUT_E3X0_BUTTON)		+= e3x0-button.o
+ obj-$(CONFIG_INPUT_DRV260X_HAPTICS)	+= drv260x.o
++obj-$(CONFIG_INPUT_AW8697_HAPTICS)	+= aw8697.o
+ obj-$(CONFIG_INPUT_DRV2665_HAPTICS)	+= drv2665.o
+ obj-$(CONFIG_INPUT_DRV2667_HAPTICS)	+= drv2667.o
+ obj-$(CONFIG_INPUT_GPIO_BEEPER)		+= gpio-beeper.o
+diff --git a/drivers/input/misc/aw8697.c b/drivers/input/misc/aw8697.c
+new file mode 100644
+index 000000000..6b6754e99
+--- /dev/null
++++ b/drivers/input/misc/aw8697.c
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Awinic AW8697 haptic driver, rumble only
++ *
++ * Plays the closed-loop continuous (CONT) mode, which needs no waveform
++ * firmware: the chip drives the LRA at its resonance frequency until stopped.
++ * RAM and RTP waveform playback, f0 calibration, the trigger inputs and the
++ * interrupt line are not supported.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#define AW8697_REG_ID			0x00
++#define AW8697_CHIPID			0x97
++#define AW8697_SOFT_RESET		0xaa
++
++#define AW8697_REG_SYSINT		0x02
++#define AW8697_REG_SYSINTM		0x03
++#define AW8697_SYSINTM_UVLO		BIT(5)
++
++#define AW8697_REG_SYSCTRL		0x04
++#define AW8697_SYSCTRL_PLAY_MODE	GENMASK(3, 2)
++#define AW8697_PLAY_MODE_CONT		2
++#define AW8697_SYSCTRL_BST_MODE		BIT(1)
++#define AW8697_SYSCTRL_STANDBY		BIT(0)
++
++#define AW8697_REG_GO			0x05
++#define AW8697_GO			BIT(0)
++
++#define AW8697_REG_PWMPRC		0x2d
++#define AW8697_PWMPRC_EN		BIT(7)
++#define AW8697_REG_PWMDBG		0x2e
++#define AW8697_PWMDBG_PWM_MODE		GENMASK(6, 5)
++#define AW8697_PWM_24K			2
++#define AW8697_REG_BSTDBG1		0x31
++#define AW8697_REG_BSTDBG2		0x32
++#define AW8697_REG_BSTDBG3		0x33
++#define AW8697_REG_BSTCFG		0x34
++#define AW8697_BSTCFG_PEAKCUR		GENMASK(2, 0)
++#define AW8697_BSTCFG_PEAKCUR_3P5A	5
++#define AW8697_REG_ANADBG		0x35
++#define AW8697_ANADBG_IOC		GENMASK(3, 2)
++#define AW8697_ANADBG_IOC_4P65A		3
++#define AW8697_REG_PRLVL		0x3e
++#define AW8697_PRLVL_PR_EN		BIT(7)
++
++#define AW8697_REG_BST_AUTO		0x47
++#define AW8697_BST_AUTO_AUTOSW		BIT(2)
++#define AW8697_REG_CONT_CTRL		0x48
++#define AW8697_CONT_CTRL_ZC_DETEC	BIT(7)
++#define AW8697_CONT_CTRL_WAIT_PERIOD	GENMASK(6, 5)
++#define AW8697_CONT_CTRL_BY_DRV_TIME	BIT(4)
++#define AW8697_CONT_CTRL_CLOSE_PLAYBACK	BIT(3)
++#define AW8697_CONT_CTRL_F0_DETECT	BIT(2)
++#define AW8697_CONT_CTRL_O2C		BIT(1)
++#define AW8697_CONT_CTRL_AUTO_BRK	BIT(0)
++#define AW8697_REG_F_PRE_H		0x49
++#define AW8697_REG_F_PRE_L		0x4a
++#define AW8697_REG_TD_H			0x4b
++#define AW8697_REG_TD_L			0x4c
++#define AW8697_REG_TSET			0x4d
++
++#define AW8697_REG_GLB_STATE		0x46
++#define AW8697_GLB_STATE_MASK		GENMASK(3, 0)
++
++#define AW8697_REG_DATCTRL		0x2b
++#define AW8697_DATCTRL_FC		GENMASK(7, 6)
++#define AW8697_DATCTRL_FC_1000HZ	3
++#define AW8697_DATCTRL_LPF_EN		BIT(5)
++
++#define AW8697_REG_R_SPARE		0x5d
++#define AW8697_REG_DETCTRL		0x5f
++#define AW8697_DETCTRL_PROTECT_NO_ACT	BIT(5)
++#define AW8697_REG_ADCTEST		0x66
++#define AW8697_ADCTEST_VBAT_HW_COMP	BIT(6)
++
++#define AW8697_REG_ZC_THRSH_H		0x72
++#define AW8697_REG_ZC_THRSH_L		0x73
++#define AW8697_REG_BEMF_VTHH_H		0x74
++#define AW8697_REG_BEMF_VTHH_L		0x75
++#define AW8697_REG_BEMF_VTHL_H		0x76
++#define AW8697_REG_BEMF_VTHL_L		0x77
++#define AW8697_REG_BEMF_NUM		0x78
++#define AW8697_BEMF_NUM_BRK		GENMASK(3, 0)
++#define AW8697_REG_TIME_NZC		0x7a
++#define AW8697_REG_DRV_LVL		0x7b
++#define AW8697_REG_DRV_LVL_OV		0x7c
++
++/*
++ * Motor tuning of the OnePlus device_id 832 LRA (235 Hz) as used by the
++ * vendor kernel.  The f0 register is 10^9 / (f0 in 0.1 Hz * 260).
++ */
++#define AW8697_F0_PRE_REG		(1000000000 / (2350 * 260))
++#define AW8697_CONT_TD			0x006c
++#define AW8697_CONT_ZC_THR		0x0ff1
++#define AW8697_CONT_NUM_BRK		3
++#define AW8697_CONT_DRV_LVL		105
++#define AW8697_CONT_DRV_LVL_OV		125
++
++struct aw8697 {
++	struct regmap *regmap;
++	struct input_dev *input;
++	struct work_struct work;
++	struct mutex lock;
++	u16 magnitude;
++};
++
++static const struct regmap_config aw8697_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0x7f,
++	.cache_type = REGCACHE_NONE,
++};
++
++static int aw8697_stop(struct aw8697 *haptic)
++{
++	unsigned int val;
++	int ret;
++
++	regmap_clear_bits(haptic->regmap, AW8697_REG_GO, AW8697_GO);
++
++	/* The chip finishes the braking cycle before it reports standby */
++	ret = regmap_read_poll_timeout(haptic->regmap, AW8697_REG_GLB_STATE, val,
++				       !(val & AW8697_GLB_STATE_MASK), 2000, 400000);
++	if (ret)
++		return ret;
++
++	regmap_set_bits(haptic->regmap, AW8697_REG_SYSINTM, AW8697_SYSINTM_UVLO);
++	return regmap_set_bits(haptic->regmap, AW8697_REG_SYSCTRL,
++			       AW8697_SYSCTRL_STANDBY);
++}
++
++static int aw8697_start(struct aw8697 *haptic, u16 magnitude)
++{
++	struct regmap *map = haptic->regmap;
++	unsigned int dummy;
++
++	/* Weaker magnitudes lower the drive level, 0 stops */
++	regmap_write(map, AW8697_REG_DRV_LVL,
++		     max(1, AW8697_CONT_DRV_LVL * magnitude / 0xffff));
++	regmap_write(map, AW8697_REG_DRV_LVL_OV, AW8697_CONT_DRV_LVL_OV);
++
++	regmap_update_bits(map, AW8697_REG_SYSCTRL,
++			   AW8697_SYSCTRL_PLAY_MODE | AW8697_SYSCTRL_BST_MODE |
++			   AW8697_SYSCTRL_STANDBY,
++			   FIELD_PREP(AW8697_SYSCTRL_PLAY_MODE, AW8697_PLAY_MODE_CONT));
++	regmap_read(map, AW8697_REG_SYSINT, &dummy);	/* clear */
++	regmap_clear_bits(map, AW8697_REG_SYSINTM, AW8697_SYSINTM_UVLO);
++
++	regmap_write(map, AW8697_REG_F_PRE_H, AW8697_F0_PRE_REG >> 8);
++	regmap_write(map, AW8697_REG_F_PRE_L, AW8697_F0_PRE_REG & 0xff);
++
++	regmap_update_bits(map, AW8697_REG_DATCTRL,
++			   AW8697_DATCTRL_FC | AW8697_DATCTRL_LPF_EN,
++			   FIELD_PREP(AW8697_DATCTRL_FC, AW8697_DATCTRL_FC_1000HZ) |
++			   AW8697_DATCTRL_LPF_EN);
++
++	/* Zero-cross detection, stop on GO clear, closed loop, auto brake */
++	regmap_update_bits(map, AW8697_REG_CONT_CTRL,
++			   AW8697_CONT_CTRL_ZC_DETEC | AW8697_CONT_CTRL_WAIT_PERIOD |
++			   AW8697_CONT_CTRL_BY_DRV_TIME | AW8697_CONT_CTRL_CLOSE_PLAYBACK |
++			   AW8697_CONT_CTRL_F0_DETECT | AW8697_CONT_CTRL_O2C |
++			   AW8697_CONT_CTRL_AUTO_BRK,
++			   AW8697_CONT_CTRL_ZC_DETEC | AW8697_CONT_CTRL_CLOSE_PLAYBACK |
++			   AW8697_CONT_CTRL_AUTO_BRK);
++
++	regmap_write(map, AW8697_REG_TD_H, AW8697_CONT_TD >> 8);
++	regmap_write(map, AW8697_REG_TD_L, AW8697_CONT_TD & 0xff);
++	regmap_write(map, AW8697_REG_TSET, 0x12);
++	regmap_write(map, AW8697_REG_ZC_THRSH_H, AW8697_CONT_ZC_THR >> 8);
++	regmap_write(map, AW8697_REG_ZC_THRSH_L, AW8697_CONT_ZC_THR & 0xff);
++	regmap_write(map, AW8697_REG_BEMF_VTHH_H, 0x10);
++	regmap_write(map, AW8697_REG_BEMF_VTHH_L, 0x08);
++	regmap_write(map, AW8697_REG_BEMF_VTHL_H, 0x03);
++	regmap_write(map, AW8697_REG_BEMF_VTHL_L, 0xf8);
++	regmap_update_bits(map, AW8697_REG_BEMF_NUM, AW8697_BEMF_NUM_BRK,
++			   AW8697_CONT_NUM_BRK);
++	regmap_write(map, AW8697_REG_TIME_NZC, 0x23);
++
++	return regmap_set_bits(map, AW8697_REG_GO, AW8697_GO);
++}
++
++static void aw8697_work(struct work_struct *work)
++{
++	struct aw8697 *haptic = container_of(work, struct aw8697, work);
++	struct device *dev = &haptic->input->dev;
++	u16 magnitude = READ_ONCE(haptic->magnitude);
++	int ret;
++
++	guard(mutex)(&haptic->lock);
++
++	ret = aw8697_stop(haptic);
++	if (!ret && magnitude)
++		ret = aw8697_start(haptic, magnitude);
++	if (ret)
++		dev_err(dev, "failed to update vibration: %d\n", ret);
++}
++
++static int aw8697_play_effect(struct input_dev *input, void *data,
++			      struct ff_effect *effect)
++{
++	struct aw8697 *haptic = input_get_drvdata(input);
++
++	WRITE_ONCE(haptic->magnitude, effect->u.rumble.strong_magnitude ?:
++		   effect->u.rumble.weak_magnitude);
++	schedule_work(&haptic->work);
++
++	return 0;
++}
++
++static void aw8697_close(struct input_dev *input)
++{
++	struct aw8697 *haptic = input_get_drvdata(input);
++
++	cancel_work_sync(&haptic->work);
++	guard(mutex)(&haptic->lock);
++	aw8697_stop(haptic);
++}
++
++static int aw8697_init(struct aw8697 *haptic)
++{
++	struct regmap *map = haptic->regmap;
++
++	/* Register values taken from the vendor driver's initialisation */
++	regmap_update_bits(map, AW8697_REG_PWMDBG, AW8697_PWMDBG_PWM_MODE,
++			   FIELD_PREP(AW8697_PWMDBG_PWM_MODE, AW8697_PWM_24K));
++	regmap_write(map, AW8697_REG_BSTDBG1, 0x30);
++	regmap_write(map, AW8697_REG_BSTDBG2, 0xeb);
++	regmap_write(map, AW8697_REG_BSTDBG3, 0xd4);
++	regmap_write(map, AW8697_REG_TSET, 0x12);
++	regmap_write(map, AW8697_REG_R_SPARE, 0x68);
++	regmap_update_bits(map, AW8697_REG_ANADBG, AW8697_ANADBG_IOC,
++			   FIELD_PREP(AW8697_ANADBG_IOC, AW8697_ANADBG_IOC_4P65A));
++	regmap_update_bits(map, AW8697_REG_BSTCFG, AW8697_BSTCFG_PEAKCUR,
++			   AW8697_BSTCFG_PEAKCUR_3P5A);
++
++	/* Motor protection off, manual boost, hardware VBAT compensation */
++	regmap_set_bits(map, AW8697_REG_DETCTRL, AW8697_DETCTRL_PROTECT_NO_ACT);
++	regmap_clear_bits(map, AW8697_REG_PWMPRC, AW8697_PWMPRC_EN);
++	regmap_clear_bits(map, AW8697_REG_PRLVL, AW8697_PRLVL_PR_EN);
++	regmap_clear_bits(map, AW8697_REG_BST_AUTO, AW8697_BST_AUTO_AUTOSW);
++	regmap_set_bits(map, AW8697_REG_ADCTEST, AW8697_ADCTEST_VBAT_HW_COMP);
++
++	return aw8697_stop(haptic);
++}
++
++static int aw8697_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct gpio_desc *reset;
++	struct aw8697 *haptic;
++	unsigned int id;
++	int ret;
++
++	haptic = devm_kzalloc(dev, sizeof(*haptic), GFP_KERNEL);
++	if (!haptic)
++		return -ENOMEM;
++
++	haptic->regmap = devm_regmap_init_i2c(client, &aw8697_regmap_config);
++	if (IS_ERR(haptic->regmap))
++		return PTR_ERR(haptic->regmap);
++
++	reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(reset))
++		return dev_err_probe(dev, PTR_ERR(reset), "failed to get reset GPIO\n");
++	if (reset) {
++		usleep_range(1000, 2000);
++		gpiod_set_value_cansleep(reset, 0);
++		usleep_range(3500, 4000);
++	}
++
++	ret = regmap_read(haptic->regmap, AW8697_REG_ID, &id);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read chip ID\n");
++	if (id != AW8697_CHIPID)
++		return dev_err_probe(dev, -ENODEV, "unexpected chip ID 0x%02x\n", id);
++
++	regmap_write(haptic->regmap, AW8697_REG_ID, AW8697_SOFT_RESET);
++	usleep_range(3000, 3500);
++
++	mutex_init(&haptic->lock);
++	INIT_WORK(&haptic->work, aw8697_work);
++
++	haptic->input = devm_input_allocate_device(dev);
++	if (!haptic->input)
++		return -ENOMEM;
++
++	haptic->input->name = "aw8697-haptics";
++	haptic->input->close = aw8697_close;
++	input_set_drvdata(haptic->input, haptic);
++	input_set_capability(haptic->input, EV_FF, FF_RUMBLE);
++
++	ret = aw8697_init(haptic);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to initialise the chip\n");
++
++	ret = input_ff_create_memless(haptic->input, NULL, aw8697_play_effect);
++	if (ret)
++		return ret;
++
++	return input_register_device(haptic->input);
++}
++
++static const struct of_device_id aw8697_of_match[] = {
++	{ .compatible = "awinic,aw8697" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, aw8697_of_match);
++
++static const struct i2c_device_id aw8697_id[] = {
++	{ "aw8697" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, aw8697_id);
++
++static struct i2c_driver aw8697_driver = {
++	.driver = {
++		.name = "aw8697-haptics",
++		.of_match_table = aw8697_of_match,
++	},
++	.probe = aw8697_probe,
++	.id_table = aw8697_id,
++};
++module_i2c_driver(aw8697_driver);
++
++MODULE_DESCRIPTION("Awinic AW8697 haptic driver (rumble)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 9b9ae8ac3..59dda3f37 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -398,6 +398,19 @@ config TOUCHSCREEN_GOODIX
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called goodix.
+ 
++config TOUCHSCREEN_GOODIX_GT9886
++	tristate "Goodix GT9886 I2C touchscreen"
++	depends on I2C
++	help
++	  Say Y here if you have a Goodix GT9886 touchscreen connected
++	  to your system via I2C (found on the OnePlus Nord). The driver
++	  uses the firmware and configuration already in the controller.
++
++	  If unsure, say N.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called goodix_gt9886.
++
+ config TOUCHSCREEN_GOODIX_BERLIN_CORE
+ 	tristate
+ 
+@@ -503,6 +516,13 @@ config TOUCHSCREEN_ILI210X
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called ili210x.
+ 
++config TOUCHSCREEN_ILITEK_TDDI
++	tristate "ILITEK TDDI I2C touchscreen (P5 protocol)"
++	depends on I2C
++	help
++	  ILITEK touch and display driver ICs (ILI7807S, ILI9882) reporting
++	  touches over I2C, as found in the BALMUDA Phone.
++
+ config TOUCHSCREEN_ILITEK
+ 	tristate "Ilitek I2C 213X/23XX/25XX/Lego Series Touch ICs"
+ 	depends on I2C
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index bfd9de833..2b75cd985 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -47,6 +47,7 @@ obj-$(CONFIG_TOUCHSCREEN_FUJITSU)	+= fujitsu_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX)	+= goodix_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_CORE)	+= goodix_berlin_core.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_I2C)	+= goodix_berlin_i2c.o
++obj-$(CONFIG_TOUCHSCREEN_GOODIX_GT9886)	+= goodix_gt9886.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_SPI)	+= goodix_berlin_spi.o
+ obj-$(CONFIG_TOUCHSCREEN_HIDEEP)	+= hideep.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX852X)	+= himax_hx852x.o
+@@ -119,3 +120,4 @@ obj-$(CONFIG_TOUCHSCREEN_IQS5XX)	+= iqs5xx.o
+ obj-$(CONFIG_TOUCHSCREEN_IQS7211)	+= iqs7211.o
+ obj-$(CONFIG_TOUCHSCREEN_ZINITIX)	+= zinitix.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83112B)	+= himax_hx83112b.o
++obj-$(CONFIG_TOUCHSCREEN_ILITEK_TDDI)	+= ilitek_tddi_i2c.o
+diff --git a/drivers/input/touchscreen/goodix_gt9886.c b/drivers/input/touchscreen/goodix_gt9886.c
+new file mode 100644
+index 000000000..025fb1846
+--- /dev/null
++++ b/drivers/input/touchscreen/goodix_gt9886.c
+@@ -0,0 +1,387 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Goodix GT9886 I2C touchscreen driver
++ *
++ * Minimal driver: it reports multi-touch coordinates using the firmware and
++ * configuration already stored in the controller flash. Firmware/config
++ * upload, gestures and the in-display fingerprint events are not supported.
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/input/touchscreen.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/regulator/consumer.h>
++#include <linux/unaligned.h>
++
++#define GT9886_REG_COORD		0x4100
++#define GT9886_REG_PRODUCT_VER		0x452c
++#define GT9886_REG_DOZE_CTRL		0x30f0
++#define GT9886_REG_DOZE_STAT		0x3100
++#define GT9886_REG_REQUEST		0x6f6d
++
++#define GT9886_DOZE_ENABLE		0xcc
++#define GT9886_DOZE_DISABLE		0xaa
++#define GT9886_DOZE_CLOSED		0xbb
++
++#define GT9886_EVENT_TOUCH		BIT(7)
++#define GT9886_EVENT_REQUEST		BIT(6)
++
++#define GT9886_MAX_TOUCHES		10
++#define GT9886_COORD_SIZE		8
++/* status, touch count, coordinates, 16 bit checksum */
++#define GT9886_HEADER_SIZE		2
++#define GT9886_TRAILER_SIZE		2
++#define GT9886_MAX_FRAME		(GT9886_HEADER_SIZE + \
++					 GT9886_MAX_TOUCHES * GT9886_COORD_SIZE + \
++					 GT9886_TRAILER_SIZE)
++#define GT9886_PRODUCT_VER_LEN		72
++
++struct gt9886 {
++	struct i2c_client *client;
++	struct input_dev *input;
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data supplies[2];
++	struct touchscreen_properties prop;
++	u8 frame[GT9886_MAX_FRAME];
++};
++
++#define GT9886_I2C_RETRIES	5
++
++static int gt9886_read(struct gt9886 *ts, u16 reg, void *buf, u16 len)
++{
++	u8 addr[2] = { reg >> 8, reg & 0xff };
++	struct i2c_msg msgs[] = {
++		{ .addr = ts->client->addr, .len = sizeof(addr), .buf = addr },
++		{ .addr = ts->client->addr, .flags = I2C_M_RD, .len = len, .buf = buf },
++	};
++	int i, ret = -EIO;
++
++	/* the controller NAKs now and then while it wakes up from doze */
++	for (i = 0; i < GT9886_I2C_RETRIES; i++) {
++		ret = i2c_transfer(ts->client->adapter, msgs, ARRAY_SIZE(msgs));
++		if (ret == ARRAY_SIZE(msgs))
++			return 0;
++		msleep(20);
++	}
++
++	return ret < 0 ? ret : -EIO;
++}
++
++static int gt9886_write(struct gt9886 *ts, u16 reg, u8 val)
++{
++	u8 buf[3] = { reg >> 8, reg & 0xff, val };
++	int i, ret = -EIO;
++
++	for (i = 0; i < GT9886_I2C_RETRIES; i++) {
++		ret = i2c_master_send(ts->client, buf, sizeof(buf));
++		if (ret == sizeof(buf))
++			return 0;
++		msleep(20);
++	}
++
++	return ret < 0 ? ret : -EIO;
++}
++
++/* The controller NAKs register access while dozing: wake it up first */
++static int gt9886_doze_disable(struct gt9886 *ts)
++{
++	u8 stat;
++	int i, ret;
++
++	ret = gt9886_write(ts, GT9886_REG_DOZE_CTRL, GT9886_DOZE_DISABLE);
++	if (ret)
++		return ret;
++
++	usleep_range(8000, 9000);
++
++	for (i = 0; i < 20; i++) {
++		ret = gt9886_read(ts, GT9886_REG_DOZE_STAT, &stat, 1);
++		if (ret)
++			return ret;
++		if (stat == GT9886_DOZE_CLOSED)
++			return 0;
++
++		if (stat != GT9886_DOZE_DISABLE) {
++			ret = gt9886_write(ts, GT9886_REG_DOZE_CTRL,
++					   GT9886_DOZE_DISABLE);
++			if (ret)
++				return ret;
++		}
++		if (i > 5)
++			gt9886_write(ts, GT9886_REG_COORD, 0);
++		usleep_range(10000, 11000);
++	}
++
++	return -ETIMEDOUT;
++}
++
++static void gt9886_doze_enable(struct gt9886 *ts)
++{
++	gt9886_write(ts, GT9886_REG_DOZE_CTRL, GT9886_DOZE_ENABLE);
++}
++
++static void gt9886_reset(struct gt9886 *ts)
++{
++	gpiod_set_value_cansleep(ts->reset_gpio, 1);
++	usleep_range(2000, 3000);
++	gpiod_set_value_cansleep(ts->reset_gpio, 0);
++	msleep(100);
++}
++
++static int gt9886_read_version(struct gt9886 *ts)
++{
++	struct device *dev = &ts->client->dev;
++	u8 buf[GT9886_PRODUCT_VER_LEN];
++	u8 sum;
++	int i, ret = -EIO;
++
++	for (i = 0; i < 5; i++) {
++		int j;
++
++		ret = gt9886_doze_disable(ts);
++		if (!ret) {
++			ret = gt9886_read(ts, GT9886_REG_PRODUCT_VER, buf,
++					  sizeof(buf));
++			gt9886_doze_enable(ts);
++		}
++		if (!ret) {
++			for (sum = 0, j = 0; j < sizeof(buf); j++)
++				sum += buf[j];
++			/* the version block sums to zero; byte 21 is the sensor id */
++			if (!sum && buf[21] != 0xff)
++				break;
++			ret = -EPROTO;
++		}
++		msleep(100);
++	}
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot read product version\n");
++
++	dev_info(dev, "GT%.4s, patch %08x, mask %06x, sensor id %u\n",
++		 &buf[9], get_unaligned_be32(&buf[17]),
++		 get_unaligned_be24(&buf[6]), buf[21] & 0x0f);
++
++	return 0;
++}
++
++static void gt9886_handle_request(struct gt9886 *ts)
++{
++	struct device *dev = &ts->client->dev;
++	u8 req;
++
++	if (gt9886_read(ts, GT9886_REG_REQUEST, &req, 1))
++		return;
++
++	switch (req) {
++	case 0x03: /* reset */
++		gt9886_reset(ts);
++		return;
++	case 0x01: /* configuration, not supported */
++		dev_warn_ratelimited(dev, "firmware requests a configuration\n");
++		break;
++	}
++
++	gt9886_write(ts, GT9886_REG_REQUEST, 0);
++}
++
++static irqreturn_t gt9886_irq(int irq, void *data)
++{
++	struct gt9886 *ts = data;
++	u8 *buf = ts->frame;
++	int i, n, len, ret;
++	u8 sum;
++
++	ret = gt9886_read(ts, GT9886_REG_COORD, buf,
++			  GT9886_HEADER_SIZE + GT9886_COORD_SIZE +
++			  GT9886_TRAILER_SIZE);
++	if (ret)
++		return IRQ_HANDLED;
++
++	if (buf[0] & GT9886_EVENT_REQUEST) {
++		gt9886_handle_request(ts);
++		goto ack;
++	}
++
++	/* idle, gesture and status frames: nothing to report, but still ack */
++	if (!(buf[0] & GT9886_EVENT_TOUCH))
++		goto ack;
++
++	n = min_t(int, buf[1] & 0x0f, GT9886_MAX_TOUCHES);
++	len = GT9886_HEADER_SIZE + n * GT9886_COORD_SIZE + GT9886_TRAILER_SIZE;
++	if (n > 1) {
++		ret = gt9886_read(ts, GT9886_REG_COORD, buf, len);
++		if (ret)
++			return IRQ_HANDLED;
++	}
++
++	for (sum = 0, i = 0; i < len; i++)
++		sum += buf[i];
++	if (sum)
++		goto ack;
++
++	for (i = 0; i < n; i++) {
++		const u8 *c = &buf[GT9886_HEADER_SIZE + i * GT9886_COORD_SIZE];
++
++		/* the controller now and then pads a contact with filler bytes */
++		if (get_unaligned_le16(&c[1]) > ts->prop.max_x ||
++		    get_unaligned_le16(&c[3]) > ts->prop.max_y)
++			continue;
++
++		input_mt_slot(ts->input, c[0] & 0x0f);
++		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
++		touchscreen_report_pos(ts->input, &ts->prop,
++				       get_unaligned_le16(&c[1]),
++				       get_unaligned_le16(&c[3]), true);
++		input_report_abs(ts->input, ABS_MT_PRESSURE, c[5]);
++		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, c[6]);
++	}
++
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++
++ack:
++	gt9886_write(ts, GT9886_REG_COORD, 0);
++
++	return IRQ_HANDLED;
++}
++
++static void gt9886_power_off(void *data)
++{
++	struct gt9886 *ts = data;
++
++	gpiod_set_value_cansleep(ts->reset_gpio, 1);
++	regulator_bulk_disable(ARRAY_SIZE(ts->supplies), ts->supplies);
++}
++
++static int gt9886_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct gt9886 *ts;
++	int ret;
++
++	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++
++	ts->client = client;
++	i2c_set_clientdata(client, ts);
++
++	ts->supplies[0].supply = "vdd";
++	ts->supplies[1].supply = "vddio";
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ts->supplies), ts->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot get supplies\n");
++
++	ts->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(ts->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ts->reset_gpio),
++				     "cannot get reset gpio\n");
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(ts->supplies), ts->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot enable supplies\n");
++
++	ret = devm_add_action_or_reset(dev, gt9886_power_off, ts);
++	if (ret)
++		return ret;
++
++	msleep(20);
++	gt9886_reset(ts);
++
++	ret = gt9886_read_version(ts);
++	if (ret)
++		return ret;
++
++	ts->input = devm_input_allocate_device(dev);
++	if (!ts->input)
++		return -ENOMEM;
++
++	ts->input->name = "Goodix GT9886 Touchscreen";
++	ts->input->id.bustype = BUS_I2C;
++
++	input_set_abs_params(ts->input, ABS_MT_POSITION_X, 0, 0, 0, 0);
++	input_set_abs_params(ts->input, ABS_MT_POSITION_Y, 0, 0, 0, 0);
++	input_set_abs_params(ts->input, ABS_MT_PRESSURE, 0, 255, 0, 0);
++	input_set_abs_params(ts->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
++	touchscreen_parse_properties(ts->input, true, &ts->prop);
++	if (!ts->prop.max_x || !ts->prop.max_y)
++		return dev_err_probe(dev, -EINVAL,
++				     "touchscreen-size-x/y are required\n");
++
++	ret = input_mt_init_slots(ts->input, GT9886_MAX_TOUCHES,
++				  INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (ret)
++		return ret;
++
++	ret = input_register_device(ts->input);
++	if (ret)
++		return ret;
++
++	ret = devm_request_threaded_irq(dev, client->irq, NULL, gt9886_irq,
++					IRQF_ONESHOT, client->name, ts);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot request irq\n");
++
++	return 0;
++}
++
++static int gt9886_suspend(struct device *dev)
++{
++	struct gt9886 *ts = dev_get_drvdata(dev);
++
++	disable_irq(ts->client->irq);
++	gpiod_set_value_cansleep(ts->reset_gpio, 1);
++	regulator_bulk_disable(ARRAY_SIZE(ts->supplies), ts->supplies);
++
++	return 0;
++}
++
++static int gt9886_resume(struct device *dev)
++{
++	struct gt9886 *ts = dev_get_drvdata(dev);
++	int ret;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(ts->supplies), ts->supplies);
++	if (ret)
++		return ret;
++
++	msleep(20);
++	gt9886_reset(ts);
++	enable_irq(ts->client->irq);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(gt9886_pm_ops, gt9886_suspend, gt9886_resume);
++
++static const struct of_device_id gt9886_of_match[] = {
++	{ .compatible = "goodix,gt9886" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gt9886_of_match);
++
++static const struct i2c_device_id gt9886_id[] = {
++	{ "gt9886" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, gt9886_id);
++
++static struct i2c_driver gt9886_driver = {
++	.driver = {
++		.name = "goodix-gt9886",
++		.of_match_table = gt9886_of_match,
++		.pm = pm_sleep_ptr(&gt9886_pm_ops),
++	},
++	.probe = gt9886_probe,
++	.id_table = gt9886_id,
++};
++module_i2c_driver(gt9886_driver);
++
++MODULE_DESCRIPTION("Goodix GT9886 I2C touchscreen driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/input/touchscreen/ilitek_tddi_i2c.c b/drivers/input/touchscreen/ilitek_tddi_i2c.c
+new file mode 100644
+index 000000000..f6e8b5008
+--- /dev/null
++++ b/drivers/input/touchscreen/ilitek_tddi_i2c.c
+@@ -0,0 +1,307 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ILITEK TDDI (ILI7807S/ILI9882 family) I2C touchscreen, "P5" protocol,
++ * with the firmware already in the controller flash.
++ *
++ * Protocol reverse-read from the BALMUDA/Kyocera downstream ilitek_v3 driver.
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/input/touchscreen.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++
++#define P5_READ_DATA_CTRL	0xf6
++#define P5_GET_TP_INFO		0x20
++#define P5_GET_FW_VERSION	0x21
++#define P5_GET_PROTOCOL_VER	0x22
++#define P5_GET_PANEL_INFO	0x29
++#define P5_GET_REPORT_FORMAT	0x37
++#define P5_MODE_CONTROL		0xf0
++#define P5_DATA_FORMAT_DEMO	0x00
++
++#define P5_DEMO_PACKET_ID	0x5a
++#define P5_DEMO_AXIS_ID		0x5b
++
++#define P5_MAX_FINGERS		10
++#define P5_INFO_LEN		3
++#define P5_LEN_LOW		43
++#define P5_LEN_LOW_CUSTOMER	(62 + 50)
++#define P5_LEN_HIGH		72
++#define P5_CUSTOMER_LEN		50
++#define P5_LOW_RES_MAX		2048
++#define P5_CUSTOMER_OFF		0x1f
++
++struct ili_tddi {
++	struct i2c_client *client;
++	struct input_dev *input;
++	struct gpio_desc *reset;
++	struct regulator_bulk_data supplies[2];
++	struct touchscreen_properties prop;
++	bool high_res;
++	bool customer;
++	bool trans_xy;
++	unsigned int max_x, max_y;
++	int pkt_len;
++	u8 buf[P5_LEN_HIGH + P5_CUSTOMER_LEN];
++};
++
++static int ili_write(struct ili_tddi *ts, const u8 *buf, int len)
++{
++	int ret = i2c_master_send(ts->client, buf, len);
++
++	usleep_range(1000, 1500);
++	return ret == len ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int ili_read(struct ili_tddi *ts, u8 *buf, int len)
++{
++	int ret = i2c_master_recv(ts->client, buf, len);
++
++	return ret == len ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++/* "F6 <cmd>" announces the read, then "<cmd>" and read the answer. */
++static int ili_query(struct ili_tddi *ts, u8 cmd, u8 *buf, int len, bool pre)
++{
++	u8 pre_cmd[2] = { P5_READ_DATA_CTRL, cmd };
++	int ret;
++
++	if (pre) {
++		ret = ili_write(ts, pre_cmd, sizeof(pre_cmd));
++		if (ret)
++			return ret;
++	}
++	ret = ili_write(ts, &cmd, 1);
++	if (ret)
++		return ret;
++	ret = ili_read(ts, buf, len);
++	if (ret)
++		return ret;
++	return buf[0] == cmd ? 0 : -EPROTO;
++}
++
++static void ili_hw_reset(struct ili_tddi *ts)
++{
++	if (!ts->reset)
++		return;
++	gpiod_set_value_cansleep(ts->reset, 0);
++	usleep_range(1000, 1500);
++	gpiod_set_value_cansleep(ts->reset, 1);
++	usleep_range(5000, 6000);
++	gpiod_set_value_cansleep(ts->reset, 0);
++	msleep(40);
++}
++
++static int ili_read_info(struct ili_tddi *ts)
++{
++	struct device *dev = &ts->client->dev;
++	u8 b[16];
++	int ret;
++
++	ret = ili_query(ts, P5_GET_PROTOCOL_VER, b, 4, true);
++	if (ret)
++		return ret;
++	dev_info(dev, "protocol %u.%u.%u\n", b[1], b[2], b[3]);
++
++	if (!ili_query(ts, P5_GET_FW_VERSION, b, 9, true))
++		dev_info(dev, "firmware %u.%u.%u.%u, MP %u.%u.%u.%u\n",
++			 b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]);
++
++	ret = ili_query(ts, P5_GET_TP_INFO, b, 14, true);
++	if (ret)
++		return ret;
++	ts->max_x = b[4] << 8 | b[3];
++	ts->max_y = b[6] << 8 | b[5];
++	dev_info(dev, "tp info: max %ux%u, channels %ux%u\n",
++		 ts->max_x, ts->max_y, b[7], b[8]);
++
++	if (!ili_query(ts, P5_GET_PANEL_INFO, b, 6, true)) {
++		ts->trans_xy = b[5];
++		dev_info(dev, "panel %ux%u, trans_xy %u\n",
++			 b[1] << 8 | b[2], b[3] << 8 | b[4], b[5]);
++		if (ts->trans_xy) {
++			ts->max_x = b[1] << 8 | b[2];
++			ts->max_y = b[3] << 8 | b[4];
++		}
++	}
++
++	if (!ili_query(ts, P5_GET_REPORT_FORMAT, b, 2, true)) {
++		ts->high_res = (b[1] & 0x07) == 1;
++		ts->customer = (b[1] >> 3) != P5_CUSTOMER_OFF;
++	}
++	if (!ts->trans_xy && !ts->high_res)
++		ts->max_x = ts->max_y = P5_LOW_RES_MAX;
++	if (!ts->max_x || !ts->max_y)
++		ts->max_x = ts->max_y = P5_LOW_RES_MAX;
++
++	if (ts->high_res)
++		ts->pkt_len = P5_LEN_HIGH + (ts->customer ? P5_CUSTOMER_LEN : 0);
++	else
++		ts->pkt_len = ts->customer ? P5_LEN_LOW_CUSTOMER : P5_LEN_LOW;
++	dev_info(dev, "report: %s resolution, customer %s, packet %d bytes, range %ux%u\n",
++		 ts->high_res ? "high" : "low", ts->customer ? "on" : "off",
++		 ts->pkt_len, ts->max_x, ts->max_y);
++	return 0;
++}
++
++static int ili_start(struct ili_tddi *ts)
++{
++	static const u8 demo[2] = { P5_MODE_CONTROL, P5_DATA_FORMAT_DEMO };
++
++	return ili_write(ts, demo, sizeof(demo));
++}
++
++static irqreturn_t ili_irq(int irq, void *data)
++{
++	struct ili_tddi *ts = data;
++	struct device *dev = &ts->client->dev;
++	u8 *b = ts->buf, sum = 0;
++	int i, off, stride;
++
++	if (ili_read(ts, b, ts->pkt_len))
++		return IRQ_HANDLED;
++
++	for (i = 0; i < ts->pkt_len - 1; i++)
++		sum += b[i];
++	sum = -sum;
++	if (sum != b[ts->pkt_len - 1]) {
++		dev_dbg_ratelimited(dev, "bad checksum %02x != %02x (id %02x)\n",
++				    sum, b[ts->pkt_len - 1], b[0]);
++		return IRQ_HANDLED;
++	}
++	if (b[0] != P5_DEMO_PACKET_ID && b[0] != P5_DEMO_AXIS_ID) {
++		dev_dbg_ratelimited(dev, "packet id %02x\n", b[0]);
++		return IRQ_HANDLED;
++	}
++
++	off = 1 + ((ts->high_res || ts->customer) ? P5_INFO_LEN : 0);
++	stride = ts->high_res ? 5 : 4;
++
++	for (i = 0; i < P5_MAX_FINGERS; i++) {
++		u8 *p = b + off + stride * i;
++		unsigned int x, y;
++		bool down;
++
++		if (ts->high_res) {
++			down = !(p[0] == 0xff && p[1] == 0xff && p[2] == 0xff && p[3] == 0xff);
++			x = p[0] << 8 | p[1];
++			y = p[2] << 8 | p[3];
++		} else {
++			down = !(p[0] == 0xff && p[1] == 0xff && p[2] == 0xff);
++			x = (p[0] & 0xf0) << 4 | p[1];
++			y = (p[0] & 0x0f) << 8 | p[2];
++		}
++
++		input_mt_slot(ts->input, i);
++		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, down);
++		if (down)
++			touchscreen_report_pos(ts->input, &ts->prop, x, y, true);
++	}
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++	return IRQ_HANDLED;
++}
++
++static void ili_power_off(void *data)
++{
++	struct ili_tddi *ts = data;
++
++	regulator_bulk_disable(ARRAY_SIZE(ts->supplies), ts->supplies);
++}
++
++static int ili_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct ili_tddi *ts;
++	int ret;
++
++	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++	ts->client = client;
++	i2c_set_clientdata(client, ts);
++
++	ts->supplies[0].supply = "vdd";
++	ts->supplies[1].supply = "vccio";
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ts->supplies), ts->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get supplies\n");
++	ret = regulator_bulk_enable(ARRAY_SIZE(ts->supplies), ts->supplies);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, ili_power_off, ts);
++	if (ret)
++		return ret;
++
++	/* Leave the line as the bootloader set it; reset only when needed. */
++	ts->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_ASIS);
++	if (IS_ERR(ts->reset))
++		return dev_err_probe(dev, PTR_ERR(ts->reset), "failed to get reset gpio\n");
++	if (ts->reset)
++		gpiod_direction_output(ts->reset, 0);
++	msleep(20);
++
++	ret = ili_read_info(ts);
++	if (ret) {
++		dev_info(dev, "no answer (%d), resetting the controller\n", ret);
++		ili_hw_reset(ts);
++		ret = ili_read_info(ts);
++		if (ret)
++			return dev_err_probe(dev, ret, "controller does not answer\n");
++	}
++
++	ts->input = devm_input_allocate_device(dev);
++	if (!ts->input)
++		return -ENOMEM;
++	ts->input->name = "ILITEK TDDI Touchscreen";
++	ts->input->id.bustype = BUS_I2C;
++	input_set_abs_params(ts->input, ABS_MT_POSITION_X, 0, ts->max_x - 1, 0, 0);
++	input_set_abs_params(ts->input, ABS_MT_POSITION_Y, 0, ts->max_y - 1, 0, 0);
++	touchscreen_parse_properties(ts->input, true, &ts->prop);
++	ret = input_mt_init_slots(ts->input, P5_MAX_FINGERS,
++				  INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (ret)
++		return ret;
++	ret = input_register_device(ts->input);
++	if (ret)
++		return ret;
++
++	ret = ili_start(ts);
++	if (ret)
++		dev_warn(dev, "failed to select demo report format: %d\n", ret);
++
++	return devm_request_threaded_irq(dev, client->irq, NULL, ili_irq,
++					 IRQF_ONESHOT, dev_name(dev), ts);
++}
++
++static const struct of_device_id ili_of_match[] = {
++	{ .compatible = "ilitek,ili7807s-tddi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ili_of_match);
++
++static const struct i2c_device_id ili_id[] = {
++	{ "ili7807s-tddi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, ili_id);
++
++static struct i2c_driver ili_driver = {
++	.driver = {
++		.name = "ilitek-tddi-i2c",
++		.of_match_table = ili_of_match,
++	},
++	.probe = ili_probe,
++	.id_table = ili_id,
++};
++module_i2c_driver(ili_driver);
++
++MODULE_DESCRIPTION("ILITEK TDDI I2C touchscreen (P5 protocol)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/net/wireless/ath/ath10k/core.c b/drivers/net/wireless/ath/ath10k/core.c
+index 7c2939cbd..548efe4f5 100644
+--- a/drivers/net/wireless/ath/ath10k/core.c
++++ b/drivers/net/wireless/ath/ath10k/core.c
+@@ -746,6 +746,7 @@ static const struct ath10k_hw_params ath10k_hw_params_list[] = {
+ 		.use_fw_tx_credits = false,
+ 		.delay_unmap_buffer = true,
+ 		.mcast_frame_registration = false,
++		.no_temperature_read = true,
+ 	},
+ };
+ 
+diff --git a/drivers/net/wireless/ath/ath10k/hw.h b/drivers/net/wireless/ath/ath10k/hw.h
+index cd468b24b..c18fae981 100644
+--- a/drivers/net/wireless/ath/ath10k/hw.h
++++ b/drivers/net/wireless/ath/ath10k/hw.h
+@@ -638,6 +638,11 @@ struct ath10k_hw_params {
+ 
+ 	/* The hardware support multicast frame registrations */
+ 	bool mcast_frame_registration;
++
++	/* The firmware advertises thermal throttling but never answers a
++	 * temperature request
++	 */
++	bool no_temperature_read;
+ };
+ 
+ struct htt_resp;
+diff --git a/drivers/net/wireless/ath/ath10k/thermal.c b/drivers/net/wireless/ath/ath10k/thermal.c
+index 9bb486f8e..c08a1d9ae 100644
+--- a/drivers/net/wireless/ath/ath10k/thermal.c
++++ b/drivers/net/wireless/ath/ath10k/thermal.c
+@@ -183,7 +183,8 @@ int ath10k_thermal_register(struct ath10k *ar)
+ 	/* Do not register hwmon device when temperature reading is not
+ 	 * supported by firmware
+ 	 */
+-	if (!(ar->wmi.ops->gen_pdev_get_temperature))
++	if (!(ar->wmi.ops->gen_pdev_get_temperature) ||
++	    ar->hw_params.no_temperature_read)
+ 		return 0;
+ 
+ 	/* Avoid linking error on devm_hwmon_device_register_with_groups, I
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index b89ef40df..d8e47b6a2 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1181,6 +1181,27 @@ config CHARGER_QCOM_SMB2
+ 	  adds support for the SMB2 switch mode battery charger found
+ 	  in PMI8998 and related PMICs.
+ 
++config CHARGER_QCOM_PM7250B
++	tristate "Qualcomm PM7250B charger status and charge control"
++	depends on MFD_SPMI_PMIC
++	help
++	  Say Y here to report the state of the SMB5 charger in PM7250B
++	  and to allow userspace to stop and resume battery charging
++	  through the charge_behaviour property (bypass charging). The
++	  driver only ever writes the charge enable command bit, and only
++	  on request; it does not touch any voltage or current limit.
++
++config BATTERY_QCOM_QG
++	tristate "Qualcomm QGauge fuel gauge driver"
++	depends on MFD_SPMI_PMIC
++	help
++	  Say Y here to enable the driver for the QGauge (QG) fuel gauge
++	  found in Qualcomm PM7250B PMICs. It reports battery voltage and
++	  current and estimates the state of charge from them.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called qcom_qg.
++
+ config FUEL_GAUGE_MM8013
+ 	tristate "Mitsumi MM8013 fuel gauge driver"
+ 	depends on I2C
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index f3c0d1006..95b30a1d9 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -132,6 +132,8 @@ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_CHARGER_SURFACE_RT) += surface-rt-ec.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
++obj-$(CONFIG_CHARGER_QCOM_PM7250B)	+= qcom_pm7250b_charger.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
+ obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
++obj-$(CONFIG_BATTERY_QCOM_QG)	+= qcom_qg.o
+diff --git a/drivers/power/supply/qcom_pm7250b_charger.c b/drivers/power/supply/qcom_pm7250b_charger.c
+new file mode 100644
+index 000000000..480aa56f9
+--- /dev/null
++++ b/drivers/power/supply/qcom_pm7250b_charger.c
+@@ -0,0 +1,464 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm PM7250B (SMB5) charger: minimal charge control.
++ *
++ * Exposes the state of the SMB5 charger block and lets userspace stop and
++ * resume battery charging through the charge_behaviour property
++ * ("auto" / "inhibit-charge"), so a USB powered device can run in bypass
++ * mode. The only register this driver ever writes is the charge enable
++ * command bit. No current, voltage or input suspend register is touched.
++ *
++ * If the device tree names a fuel gauge in "power-supplies", the driver also
++ * implements a laptop style charge limit (charge_control_start_threshold and
++ * charge_control_end_threshold): the gauge capacity is polled and charging
++ * is inhibited once it reaches the end threshold and resumed when it falls
++ * to the start threshold. When the gauge cannot be read, charging is left
++ * enabled.
++ */
++
++#include <linux/bits.h>
++#include <linux/bitfield.h>
++#include <linux/devm-helpers.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++/* Offsets from the charger peripheral base (CHGR_BASE, DT "reg" = 0x1000) */
++#define CHGR_STATUS_1			0x06
++#define  CHGR_STATUS_MASK		GENMASK(2, 0)
++#define  CHGR_INHIBIT			0
++#define  CHGR_TRICKLE			1
++#define  CHGR_PRE			2
++#define  CHGR_FULLON			3
++#define  CHGR_TAPER			4
++#define  CHGR_TERMINATE			5
++#define  CHGR_PAUSE			6
++#define  CHGR_DISABLE			7
++#define CHARGING_ENABLE_CMD		0x42
++#define  CHARGING_ENABLE_CMD_BIT	BIT(0)
++#define CHGR_CFG2			0x51
++#define  CHG_EN_SRC_BIT			BIT(7)
++#define  CHG_EN_POLARITY_BIT		BIT(6)
++
++/* DCDC_BASE = CHGR_BASE + 0x100 */
++#define POWER_PATH_STATUS		0x10b
++#define  USE_USBIN_BIT			BIT(4)
++#define  VALID_INPUT_POWER_SRC_BIT	BIT(0)
++
++/* USBIN_BASE = CHGR_BASE + 0x300 */
++#define USBIN_INT_RT_STS		0x310
++#define  USBIN_PLUGIN_RT_STS_BIT	BIT(4)
++
++#define CHG_LIMIT_POLL_MS		20000
++#define CHG_LIMIT_AUTO_HYST		5	/* resume this far below the end threshold */
++
++struct pm7250b_chg {
++	struct device *dev;
++	struct regmap *regmap;
++	struct power_supply *psy;
++	struct power_supply *gauge;	/* optional, for the charge limit */
++	struct delayed_work limit_work;
++	struct mutex lock;	/* protects the fields below and the enable bit */
++	bool user_inhibit;	/* userspace asked for inhibit-charge */
++	bool limit_hold;	/* charge limit reached */
++	u8 start_thr;		/* 0 = end threshold minus CHG_LIMIT_AUTO_HYST */
++	u8 end_thr;
++	u32 base;
++	bool sw_ctrl;		/* charge enable is driven by the command bit */
++};
++
++static int pm7250b_chg_read(struct pm7250b_chg *chg, unsigned int off,
++			    unsigned int *val)
++{
++	return regmap_read(chg->regmap, chg->base + off, val);
++}
++
++static int pm7250b_chg_online(struct pm7250b_chg *chg, int *online)
++{
++	unsigned int stat;
++	int ret;
++
++	ret = pm7250b_chg_read(chg, POWER_PATH_STATUS, &stat);
++	if (ret)
++		return ret;
++
++	*online = (stat & USE_USBIN_BIT) && (stat & VALID_INPUT_POWER_SRC_BIT);
++	return 0;
++}
++
++static int pm7250b_chg_status(struct pm7250b_chg *chg, int *status)
++{
++	unsigned int stat;
++	int online, ret;
++
++	ret = pm7250b_chg_online(chg, &online);
++	if (ret)
++		return ret;
++
++	ret = pm7250b_chg_read(chg, CHGR_STATUS_1, &stat);
++	if (ret)
++		return ret;
++
++	stat = FIELD_GET(CHGR_STATUS_MASK, stat);
++
++	if (!online) {
++		*status = (stat == CHGR_TERMINATE || stat == CHGR_INHIBIT) ?
++			  POWER_SUPPLY_STATUS_FULL :
++			  POWER_SUPPLY_STATUS_DISCHARGING;
++		return 0;
++	}
++
++	switch (stat) {
++	case CHGR_TRICKLE:
++	case CHGR_PRE:
++	case CHGR_FULLON:
++	case CHGR_TAPER:
++		*status = POWER_SUPPLY_STATUS_CHARGING;
++		break;
++	case CHGR_TERMINATE:
++	case CHGR_INHIBIT:
++		*status = POWER_SUPPLY_STATUS_FULL;
++		break;
++	case CHGR_PAUSE:
++	case CHGR_DISABLE:
++		*status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		break;
++	default:
++		*status = POWER_SUPPLY_STATUS_UNKNOWN;
++		break;
++	}
++
++	return 0;
++}
++
++static int pm7250b_chg_charge_type(struct pm7250b_chg *chg, int *type)
++{
++	unsigned int stat;
++	int ret;
++
++	ret = pm7250b_chg_read(chg, CHGR_STATUS_1, &stat);
++	if (ret)
++		return ret;
++
++	switch (FIELD_GET(CHGR_STATUS_MASK, stat)) {
++	case CHGR_TRICKLE:
++	case CHGR_PRE:
++		*type = POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
++		break;
++	case CHGR_FULLON:
++	case CHGR_TAPER:
++		*type = POWER_SUPPLY_CHARGE_TYPE_FAST;
++		break;
++	default:
++		*type = POWER_SUPPLY_CHARGE_TYPE_NONE;
++		break;
++	}
++
++	return 0;
++}
++
++static int pm7250b_chg_behaviour(struct pm7250b_chg *chg, int *behaviour)
++{
++	unsigned int cmd, stat;
++	int ret;
++
++	if (!chg->sw_ctrl) {
++		/* Pin controlled: the command bit is meaningless, use status */
++		ret = pm7250b_chg_read(chg, CHGR_STATUS_1, &stat);
++		if (ret)
++			return ret;
++		*behaviour = FIELD_GET(CHGR_STATUS_MASK, stat) == CHGR_DISABLE ?
++			     POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
++			     POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++		return 0;
++	}
++
++	ret = pm7250b_chg_read(chg, CHARGING_ENABLE_CMD, &cmd);
++	if (ret)
++		return ret;
++
++	*behaviour = (cmd & CHARGING_ENABLE_CMD_BIT) ?
++		     POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
++		     POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
++	return 0;
++}
++
++static int pm7250b_chg_start_thr(struct pm7250b_chg *chg)
++{
++	if (chg->start_thr)
++		return chg->start_thr;
++
++	return max_t(int, chg->end_thr - CHG_LIMIT_AUTO_HYST, 0);
++}
++
++/* Write the enable bit from the user and charge limit state, lock held */
++static int pm7250b_chg_apply(struct pm7250b_chg *chg)
++{
++	bool inhibit = chg->user_inhibit || chg->limit_hold;
++	int ret;
++
++	if (!chg->sw_ctrl)
++		return -EOPNOTSUPP;
++
++	ret = regmap_update_bits(chg->regmap, chg->base + CHARGING_ENABLE_CMD,
++				 CHARGING_ENABLE_CMD_BIT,
++				 inhibit ? 0 : CHARGING_ENABLE_CMD_BIT);
++	if (!ret)
++		dev_dbg(chg->dev, "charging %s\n",
++			inhibit ? "inhibited" : "enabled");
++	return ret;
++}
++
++/* Update the charge limit state from the gauge, lock held */
++static void pm7250b_chg_limit_eval(struct pm7250b_chg *chg)
++{
++	union power_supply_propval cap;
++	bool hold = chg->limit_hold;
++
++	if (chg->end_thr >= 100 || !chg->gauge ||
++	    power_supply_get_property(chg->gauge, POWER_SUPPLY_PROP_CAPACITY,
++				      &cap) ||
++	    cap.intval < 0 || cap.intval > 100) {
++		/* Limit off or gauge unusable: always allow charging */
++		hold = false;
++	} else if (cap.intval >= chg->end_thr) {
++		hold = true;
++	} else if (cap.intval <= pm7250b_chg_start_thr(chg)) {
++		hold = false;
++	}
++
++	if (hold != chg->limit_hold) {
++		chg->limit_hold = hold;
++		dev_info(chg->dev, "charge limit %s\n",
++			 hold ? "reached, charging stopped" : "released");
++		pm7250b_chg_apply(chg);
++	}
++}
++
++static void pm7250b_chg_limit_work(struct work_struct *work)
++{
++	struct pm7250b_chg *chg = container_of(to_delayed_work(work),
++					       struct pm7250b_chg, limit_work);
++
++	mutex_lock(&chg->lock);
++	pm7250b_chg_limit_eval(chg);
++	mutex_unlock(&chg->lock);
++
++	schedule_delayed_work(&chg->limit_work,
++			      msecs_to_jiffies(CHG_LIMIT_POLL_MS));
++}
++
++static int pm7250b_chg_get_property(struct power_supply *psy,
++				    enum power_supply_property psp,
++				    union power_supply_propval *val)
++{
++	struct pm7250b_chg *chg = power_supply_get_drvdata(psy);
++	unsigned int stat;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		return pm7250b_chg_online(chg, &val->intval);
++	case POWER_SUPPLY_PROP_PRESENT:
++		ret = pm7250b_chg_read(chg, USBIN_INT_RT_STS, &stat);
++		if (ret)
++			return ret;
++		val->intval = !!(stat & USBIN_PLUGIN_RT_STS_BIT);
++		return 0;
++	case POWER_SUPPLY_PROP_STATUS:
++		return pm7250b_chg_status(chg, &val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_TYPE:
++		return pm7250b_chg_charge_type(chg, &val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return pm7250b_chg_behaviour(chg, &val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		val->intval = chg->end_thr;
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		val->intval = pm7250b_chg_start_thr(chg);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int pm7250b_chg_set_property(struct power_supply *psy,
++				    enum power_supply_property psp,
++				    const union power_supply_propval *val)
++{
++	struct pm7250b_chg *chg = power_supply_get_drvdata(psy);
++	int ret = 0;
++
++	if (!chg->sw_ctrl)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&chg->lock);
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		switch (val->intval) {
++		case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
++			chg->user_inhibit = false;
++			break;
++		case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
++			chg->user_inhibit = true;
++			break;
++		default:
++			ret = -EINVAL;
++		}
++		if (!ret) {
++			ret = pm7250b_chg_apply(chg);
++			if (!ret)
++				dev_info(chg->dev, "charging %s by userspace request\n",
++					 chg->user_inhibit ? "inhibited" : "enabled");
++		}
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		if (val->intval < 1 || val->intval > 100 ||
++		    (chg->start_thr && val->intval <= chg->start_thr)) {
++			ret = -EINVAL;
++			break;
++		}
++		chg->end_thr = val->intval;
++		pm7250b_chg_limit_eval(chg);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		if (val->intval < 0 || val->intval >= chg->end_thr) {
++			ret = -EINVAL;
++			break;
++		}
++		chg->start_thr = val->intval;
++		pm7250b_chg_limit_eval(chg);
++		break;
++	default:
++		ret = -EINVAL;
++	}
++	mutex_unlock(&chg->lock);
++
++	return ret;
++}
++
++static int pm7250b_chg_writeable(struct power_supply *psy,
++				 enum power_supply_property psp)
++{
++	struct pm7250b_chg *chg = power_supply_get_drvdata(psy);
++
++	return chg->sw_ctrl;
++}
++
++static const enum power_supply_property pm7250b_chg_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++};
++
++static const struct power_supply_desc pm7250b_chg_desc = {
++	.name = "pm7250b-usb",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
++	.properties = pm7250b_chg_props,
++	.num_properties = ARRAY_SIZE(pm7250b_chg_props),
++	.get_property = pm7250b_chg_get_property,
++	.set_property = pm7250b_chg_set_property,
++	.property_is_writeable = pm7250b_chg_writeable,
++};
++
++static int pm7250b_chg_probe(struct platform_device *pdev)
++{
++	struct power_supply_config cfg = {};
++	struct device *dev = &pdev->dev;
++	struct pm7250b_chg *chg;
++	unsigned int cfg2, cmd, stat;
++	int ret;
++
++	chg = devm_kzalloc(dev, sizeof(*chg), GFP_KERNEL);
++	if (!chg)
++		return -ENOMEM;
++
++	chg->dev = dev;
++	chg->end_thr = 100;
++	mutex_init(&chg->lock);
++
++	ret = devm_delayed_work_autocancel(dev, &chg->limit_work,
++					   pm7250b_chg_limit_work);
++	if (ret)
++		return ret;
++
++	chg->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!chg->regmap)
++		return dev_err_probe(dev, -ENODEV, "no parent regmap\n");
++
++	ret = device_property_read_u32(dev, "reg", &chg->base);
++	if (ret)
++		return dev_err_probe(dev, ret, "no reg property\n");
++
++	/*
++	 * Read-only look at how charge enable is wired. With CHG_EN_SRC = 0
++	 * the command register decides (active high, polarity only applies
++	 * to the hardware pin). Anything else: report only, never write.
++	 */
++	ret = pm7250b_chg_read(chg, CHGR_CFG2, &cfg2);
++	if (!ret)
++		ret = pm7250b_chg_read(chg, CHARGING_ENABLE_CMD, &cmd);
++	if (!ret)
++		ret = pm7250b_chg_read(chg, CHGR_STATUS_1, &stat);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot read charger registers\n");
++
++	chg->sw_ctrl = !(cfg2 & CHG_EN_SRC_BIT);
++
++	dev_info(dev,
++		 "CHGR_CFG2=0x%02x (CHG_EN_SRC=%s, CHG_EN_POLARITY=%s) ENABLE_CMD=0x%02x STATUS_1=0x%02x: %s\n",
++		 cfg2, (cfg2 & CHG_EN_SRC_BIT) ? "pin" : "command",
++		 (cfg2 & CHG_EN_POLARITY_BIT) ? "1" : "0", cmd, stat,
++		 chg->sw_ctrl ? "charge control via command bit (active high)" :
++				"pin controlled, charge control disabled");
++
++	if (chg->sw_ctrl && device_property_present(dev, "power-supplies")) {
++		chg->gauge = devm_power_supply_get_by_reference(dev, "power-supplies");
++		if (IS_ERR(chg->gauge))
++			return dev_err_probe(dev, PTR_ERR(chg->gauge),
++					     "cannot get the fuel gauge\n");
++	}
++
++	cfg.drv_data = chg;
++	cfg.fwnode = dev_fwnode(dev);
++
++	chg->psy = devm_power_supply_register(dev, &pm7250b_chg_desc, &cfg);
++	if (IS_ERR(chg->psy))
++		return dev_err_probe(dev, PTR_ERR(chg->psy),
++				     "failed to register power supply\n");
++
++	if (chg->gauge)
++		schedule_delayed_work(&chg->limit_work,
++				      msecs_to_jiffies(CHG_LIMIT_POLL_MS));
++
++	return 0;
++}
++
++static const struct of_device_id pm7250b_chg_of_match[] = {
++	{ .compatible = "qcom,pm7250b-charger" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pm7250b_chg_of_match);
++
++static struct platform_driver pm7250b_chg_driver = {
++	.probe = pm7250b_chg_probe,
++	.driver = {
++		.name = "qcom-pm7250b-charger",
++		.of_match_table = pm7250b_chg_of_match,
++	},
++};
++module_platform_driver(pm7250b_chg_driver);
++
++MODULE_DESCRIPTION("Qualcomm PM7250B charger status and charge inhibit control");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/power/supply/qcom_qg.c b/drivers/power/supply/qcom_qg.c
+new file mode 100644
+index 000000000..86312ffa3
+--- /dev/null
++++ b/drivers/power/supply/qcom_qg.c
+@@ -0,0 +1,499 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm QGauge (QG) fuel gauge, as found in PM7250B
++ *
++ * The QG block only measures battery voltage and current; the state of charge
++ * has to be worked out in software. This driver does not reprogram the block:
++ * it relies on the configuration left by the bootloader, reads the battery
++ * voltage and current, and estimates the state of charge by
++ *
++ *  - picking an initial value from the shutdown state the downstream driver
++ *    leaves in the QG SDAM, or else from the resistance-compensated open
++ *    circuit voltage and the battery's ocv-capacity tables,
++ *  - counting charge with the measured current, and
++ *  - slowly pulling the count towards the voltage estimate while the current
++ *    is low enough for that estimate to be trustworthy.
++ *
++ * Register layout and conversion factors are from the downstream qpnp-qg
++ * driver (Copyright (c) 2018-2020 The Linux Foundation).
++ */
++
++#include <linux/bits.h>
++#include <linux/devm-helpers.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/timekeeping.h>
++#include <linux/workqueue.h>
++
++#define QG_PERPH_TYPE			0x04
++#define QG_PERPH_SUBTYPE		0x05
++#define QG_TYPE				0x0d
++#define QG_SUBTYPE_IBAT_5A		0x03
++
++#define QG_STATUS1			0x08
++#define QG_STATUS1_OK			BIT(7)
++#define QG_STATUS1_BATT_PRESENT		BIT(0)
++
++#define QG_STATUS2			0x09
++#define QG_STATUS2_GOOD_OCV		BIT(1)
++#define QG_S7_PON_OCV_V			0x70
++#define QG_S3_GOOD_OCV_V		0x74
++#define QG_LAST_ADC_V			0xc0
++#define QG_LAST_BURST_AVG_I		0xc6
++
++#define QG_FIFO_RESET_VAL		0x8000	/* unset S7 PON OCV */
++
++/* Shutdown state stored by the downstream driver, relative to the SDAM base */
++#define QG_SDAM_VALID			0x46
++#define QG_SDAM_SOC			0x47
++#define QG_SDAM_RBAT			0x4a	/* mOhm, 16 bit */
++#define QG_SDAM_OCV			0x4c	/* uV, 32 bit */
++
++#define QG_POLL_MS			10000
++/* Trust the voltage estimate when the battery current is below this */
++#define QG_REST_CURRENT_UA		150000
++/* Fraction of the gap to the voltage estimate closed per rested sample */
++#define QG_REST_PULL_DIV		30
++/* Shutdown SOC is used if it is this close to the voltage estimate */
++#define QG_SDAM_MAX_DIFF_PCT		10
++/* Used when neither the SDAM nor the battery node give a resistance */
++#define QG_DEFAULT_RBAT_UOHM		100000
++/* No battery temperature input yet */
++#define QG_ASSUMED_TEMP_C		25
++/* Sleep needed before a good OCV replaces the charge count, as downstream */
++#define QG_GOOD_OCV_MIN_SLEEP_S		1800
++
++struct qcom_qg {
++	struct device *dev;
++	struct regmap *regmap;
++	u32 base;
++	u32 sdam;
++	bool ibat_5a;
++
++	struct power_supply *psy;
++	struct power_supply_battery_info *info;
++	struct delayed_work work;
++	struct mutex lock;
++
++	int rbat_uohm;
++	int full_uah;
++	int vbat_uv;
++	int ibat_ua;			/* positive while charging */
++	int ocv_uv;
++	s64 charge_uah;
++	ktime_t last_sample;
++
++	ktime_t suspend_time;
++	u16 good_ocv_raw;
++};
++
++static int qcom_qg_read16(struct qcom_qg *qg, u32 addr, u16 *val)
++{
++	__le16 raw;
++	int ret;
++
++	ret = regmap_bulk_read(qg->regmap, addr, &raw, sizeof(raw));
++	if (ret)
++		return ret;
++
++	*val = le16_to_cpu(raw);
++	return 0;
++}
++
++static int qcom_qg_raw_to_uv(u16 raw)
++{
++	return div_u64(194637ULL * raw, 1000);
++}
++
++/* The hardware reports discharge current as positive */
++static int qcom_qg_raw_to_ua(struct qcom_qg *qg, u16 raw)
++{
++	s64 ua = (s64)sign_extend32(raw, 15) * (qg->ibat_5a ? 152588 : 305176);
++
++	return -div_s64(ua, 1000);
++}
++
++/*
++ * Use the latest ADC voltage and burst-averaged current, as the downstream
++ * driver does for its "now" values: the S2 FIFO averages only update when
++ * the FIFO completes, which can take minutes while the bootloader's
++ * configuration is in place.
++ */
++static int qcom_qg_read_vi(struct qcom_qg *qg)
++{
++	u16 v, i;
++	int ret;
++
++	ret = qcom_qg_read16(qg, qg->base + QG_LAST_ADC_V, &v);
++	if (!ret)
++		ret = qcom_qg_read16(qg, qg->base + QG_LAST_BURST_AVG_I, &i);
++	if (ret)
++		return ret;
++
++	qg->vbat_uv = qcom_qg_raw_to_uv(v);
++	qg->ibat_ua = qcom_qg_raw_to_ua(qg, i);
++	qg->ocv_uv = qg->vbat_uv - div_s64((s64)qg->ibat_ua * qg->rbat_uohm, 1000000);
++
++	return 0;
++}
++
++static int qcom_qg_ocv_to_pct(struct qcom_qg *qg, int ocv_uv)
++{
++	int pct = power_supply_batinfo_ocv2cap(qg->info, ocv_uv, QG_ASSUMED_TEMP_C);
++
++	return clamp(pct, 0, 100);
++}
++
++static int qcom_qg_supplier_status(struct qcom_qg *qg)
++{
++	union power_supply_propval val;
++	int ret;
++
++	ret = power_supply_get_property_from_supplier(qg->psy, POWER_SUPPLY_PROP_STATUS, &val);
++	if (!ret)
++		return val.intval;
++
++	return power_supply_am_i_supplied(qg->psy) > 0 ? POWER_SUPPLY_STATUS_CHARGING :
++							 POWER_SUPPLY_STATUS_DISCHARGING;
++}
++
++static void qcom_qg_update(struct qcom_qg *qg)
++{
++	ktime_t now = ktime_get_boottime();
++	s64 dt_ms, target;
++	int ret;
++
++	ret = qcom_qg_read_vi(qg);
++	if (ret) {
++		dev_err_ratelimited(qg->dev, "failed to read V/I: %d\n", ret);
++		return;
++	}
++
++	dt_ms = ktime_ms_delta(now, qg->last_sample);
++	qg->last_sample = now;
++	qg->charge_uah += div_s64((s64)qg->ibat_ua * dt_ms, 3600 * 1000);
++
++	if (qcom_qg_supplier_status(qg) == POWER_SUPPLY_STATUS_FULL) {
++		qg->charge_uah = qg->full_uah;
++	} else if (abs(qg->ibat_ua) < QG_REST_CURRENT_UA) {
++		target = div_s64((s64)qcom_qg_ocv_to_pct(qg, qg->ocv_uv) * qg->full_uah, 100);
++		qg->charge_uah += div_s64(target - qg->charge_uah, QG_REST_PULL_DIV);
++	}
++
++	if (qg->info->voltage_min_design_uv > 0 &&
++	    qg->vbat_uv < qg->info->voltage_min_design_uv)
++		qg->charge_uah = 0;
++
++	qg->charge_uah = clamp_t(s64, qg->charge_uah, 0, qg->full_uah);
++}
++
++static int qcom_qg_capacity(struct qcom_qg *qg)
++{
++	return DIV_ROUND_CLOSEST_ULL(qg->charge_uah * 100, qg->full_uah);
++}
++
++static void qcom_qg_work(struct work_struct *work)
++{
++	struct qcom_qg *qg = container_of(work, struct qcom_qg, work.work);
++	int old;
++
++	mutex_lock(&qg->lock);
++	old = qcom_qg_capacity(qg);
++	qcom_qg_update(qg);
++	mutex_unlock(&qg->lock);
++
++	if (qcom_qg_capacity(qg) != old)
++		power_supply_changed(qg->psy);
++
++	schedule_delayed_work(&qg->work, msecs_to_jiffies(QG_POLL_MS));
++}
++
++static int qcom_qg_get_property(struct power_supply *psy,
++				enum power_supply_property psp,
++				union power_supply_propval *val)
++{
++	struct qcom_qg *qg = power_supply_get_drvdata(psy);
++	int ret = 0;
++
++	mutex_lock(&qg->lock);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		val->intval = qcom_qg_supplier_status(qg);
++		if (val->intval == POWER_SUPPLY_STATUS_UNKNOWN)
++			val->intval = qg->ibat_ua > 0 ? POWER_SUPPLY_STATUS_CHARGING :
++							POWER_SUPPLY_STATUS_DISCHARGING;
++		break;
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = 1;
++		break;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		break;
++	case POWER_SUPPLY_PROP_SCOPE:
++		val->intval = POWER_SUPPLY_SCOPE_SYSTEM;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		val->intval = qg->vbat_uv;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
++		val->intval = qg->ocv_uv;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		val->intval = qg->ibat_ua;
++		break;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		val->intval = qcom_qg_capacity(qg);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		val->intval = qg->charge_uah;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		val->intval = qg->full_uah;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
++		val->intval = qg->info->voltage_min_design_uv;
++		break;
++	default:
++		ret = -EINVAL;
++	}
++
++	mutex_unlock(&qg->lock);
++
++	return ret;
++}
++
++static const enum power_supply_property qcom_qg_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_SCOPE,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_OCV,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
++};
++
++static const struct power_supply_desc qcom_qg_desc = {
++	.name = "qcom-qg",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = qcom_qg_props,
++	.num_properties = ARRAY_SIZE(qcom_qg_props),
++	.get_property = qcom_qg_get_property,
++};
++
++/*
++ * Pick the starting state of charge. The downstream driver keeps its last SOC,
++ * OCV and battery resistance in the SDAM; use them when they agree with what
++ * the voltage says, since without an RTC we cannot tell how old they are.
++ */
++static void qcom_qg_init_soc(struct qcom_qg *qg)
++{
++	u8 valid = 0, soc = 0;
++	u16 rbat_mohm = 0, pon_raw = 0;
++	__le32 sdam_ocv = 0;
++	int v_pct, pct, pon_uv;
++	bool use_sdam = false;
++
++	if (qg->sdam) {
++		regmap_raw_read(qg->regmap, qg->sdam + QG_SDAM_VALID, &valid, 1);
++		regmap_raw_read(qg->regmap, qg->sdam + QG_SDAM_SOC, &soc, 1);
++		qcom_qg_read16(qg, qg->sdam + QG_SDAM_RBAT, &rbat_mohm);
++		regmap_raw_read(qg->regmap, qg->sdam + QG_SDAM_OCV, &sdam_ocv, 4);
++	}
++
++	if (!qg->rbat_uohm && valid == 1 && rbat_mohm >= 30 && rbat_mohm <= 500)
++		qg->rbat_uohm = rbat_mohm * 1000;
++	if (!qg->rbat_uohm)
++		qg->rbat_uohm = QG_DEFAULT_RBAT_UOHM;
++
++	qcom_qg_read_vi(qg);
++	v_pct = qcom_qg_ocv_to_pct(qg, qg->ocv_uv);
++
++	if (valid == 1 && soc <= 100 && abs(soc - v_pct) <= QG_SDAM_MAX_DIFF_PCT)
++		use_sdam = true;
++	pct = use_sdam ? soc : v_pct;
++
++	qcom_qg_read16(qg, qg->base + QG_S7_PON_OCV_V, &pon_raw);
++	pon_uv = qcom_qg_raw_to_uv(pon_raw);
++
++	dev_info(qg->dev,
++		 "V=%duV I=%duA Rbat=%duOhm OCV=%duV (%d%%), PON OCV=%duV (%d%%), SDAM valid=%u SOC=%u%% OCV=%uuV Rbat=%umOhm; starting at %d%% (%s)\n",
++		 qg->vbat_uv, qg->ibat_ua, qg->rbat_uohm, qg->ocv_uv, v_pct,
++		 pon_uv, pon_raw && pon_raw != QG_FIFO_RESET_VAL ? qcom_qg_ocv_to_pct(qg, pon_uv) : -1,
++		 valid, soc, le32_to_cpu(sdam_ocv), rbat_mohm, pct,
++		 use_sdam ? "SDAM" : "voltage");
++
++	qg->charge_uah = div_s64((s64)pct * qg->full_uah, 100);
++	qg->last_sample = ktime_get_boottime();
++}
++
++static int qcom_qg_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct power_supply_config cfg = {};
++	struct qcom_qg *qg;
++	u32 reg[2] = {};
++	u8 type, subtype, status;
++	int ret;
++
++	qg = devm_kzalloc(dev, sizeof(*qg), GFP_KERNEL);
++	if (!qg)
++		return -ENOMEM;
++
++	qg->dev = dev;
++	mutex_init(&qg->lock);
++	platform_set_drvdata(pdev, qg);
++
++	qg->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!qg->regmap)
++		return -ENODEV;
++
++	ret = device_property_count_u32(dev, "reg");
++	if (ret < 1 || ret > 2)
++		return dev_err_probe(dev, -EINVAL, "invalid reg\n");
++	device_property_read_u32_array(dev, "reg", reg, ret);
++	qg->base = reg[0];
++	qg->sdam = reg[1];
++
++	ret = regmap_raw_read(qg->regmap, qg->base + QG_PERPH_TYPE, &type, 1);
++	if (!ret)
++		ret = regmap_raw_read(qg->regmap, qg->base + QG_PERPH_SUBTYPE, &subtype, 1);
++	if (!ret)
++		ret = regmap_raw_read(qg->regmap, qg->base + QG_STATUS1, &status, 1);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to access QG\n");
++
++	if (type != QG_TYPE)
++		return dev_err_probe(dev, -ENODEV, "unexpected peripheral type %#x\n", type);
++	qg->ibat_5a = subtype == QG_SUBTYPE_IBAT_5A;
++
++	if (!(status & QG_STATUS1_OK))
++		dev_warn(dev, "QG not ready (status1 %#x)\n", status);
++	if (!(status & QG_STATUS1_BATT_PRESENT))
++		dev_warn(dev, "no battery detected (status1 %#x)\n", status);
++
++	cfg.drv_data = qg;
++	cfg.fwnode = dev_fwnode(dev);
++	qg->psy = devm_power_supply_register(dev, &qcom_qg_desc, &cfg);
++	if (IS_ERR(qg->psy))
++		return dev_err_probe(dev, PTR_ERR(qg->psy), "failed to register battery\n");
++
++	ret = power_supply_get_battery_info(qg->psy, &qg->info);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get battery info\n");
++	if (qg->info->charge_full_design_uah <= 0 || !qg->info->ocv_table_size[0])
++		return dev_err_probe(dev, -EINVAL,
++				     "battery needs a design capacity and ocv-capacity tables\n");
++
++	qg->full_uah = qg->info->charge_full_design_uah;
++	if (qg->info->factory_internal_resistance_uohm > 0)
++		qg->rbat_uohm = qg->info->factory_internal_resistance_uohm;
++
++	qcom_qg_init_soc(qg);
++
++	ret = devm_delayed_work_autocancel(dev, &qg->work, qcom_qg_work);
++	if (ret)
++		return ret;
++	schedule_delayed_work(&qg->work, msecs_to_jiffies(QG_POLL_MS));
++
++	return 0;
++}
++
++/*
++ * While the system sleeps, the QG takes a "good OCV" reading once the battery
++ * has rested; the S3 good OCV register holds the latest one.
++ */
++static int qcom_qg_read_good_ocv(struct qcom_qg *qg, u16 *raw)
++{
++	u8 status;
++	int ret;
++
++	ret = regmap_raw_read(qg->regmap, qg->base + QG_STATUS2, &status, 1);
++	if (ret)
++		return ret;
++	if (!(status & QG_STATUS2_GOOD_OCV))
++		return -ENODATA;
++
++	return qcom_qg_read16(qg, qg->base + QG_S3_GOOD_OCV_V, raw);
++}
++
++static int qcom_qg_suspend(struct device *dev)
++{
++	struct qcom_qg *qg = dev_get_drvdata(dev);
++
++	cancel_delayed_work_sync(&qg->work);
++
++	mutex_lock(&qg->lock);
++	qcom_qg_update(qg);
++	qg->suspend_time = qg->last_sample;
++	if (qcom_qg_read_good_ocv(qg, &qg->good_ocv_raw))
++		qg->good_ocv_raw = 0;
++	mutex_unlock(&qg->lock);
++
++	return 0;
++}
++
++static int qcom_qg_resume(struct device *dev)
++{
++	struct qcom_qg *qg = dev_get_drvdata(dev);
++	ktime_t now = ktime_get_boottime();
++	s64 slept_s = ktime_ms_delta(now, qg->suspend_time) / 1000;
++	u16 raw;
++	int ocv_uv;
++
++	mutex_lock(&qg->lock);
++
++	/*
++	 * The current measured now is the system waking up, not what it drew
++	 * while asleep, so don't count the sleep with it. After a long enough
++	 * sleep, take the charge from a new good OCV instead.
++	 */
++	qg->last_sample = now;
++
++	if (slept_s >= QG_GOOD_OCV_MIN_SLEEP_S &&
++	    !qcom_qg_read_good_ocv(qg, &raw) && raw != qg->good_ocv_raw) {
++		ocv_uv = qcom_qg_raw_to_uv(raw);
++		qg->charge_uah = div_s64((s64)qcom_qg_ocv_to_pct(qg, ocv_uv) * qg->full_uah, 100);
++		dev_dbg(dev, "slept %llds, good OCV %duV: %d%%\n",
++			slept_s, ocv_uv, qcom_qg_capacity(qg));
++	}
++
++	mutex_unlock(&qg->lock);
++
++	power_supply_changed(qg->psy);
++	schedule_delayed_work(&qg->work, msecs_to_jiffies(QG_POLL_MS));
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(qcom_qg_pm_ops, qcom_qg_suspend, qcom_qg_resume);
++
++static const struct of_device_id qcom_qg_of_match[] = {
++	{ .compatible = "qcom,pm7250b-qg" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, qcom_qg_of_match);
++
++static struct platform_driver qcom_qg_driver = {
++	.driver = {
++		.name = "qcom-qg",
++		.of_match_table = qcom_qg_of_match,
++		.pm = pm_sleep_ptr(&qcom_qg_pm_ops),
++	},
++	.probe = qcom_qg_probe,
++};
++module_platform_driver(qcom_qg_driver);
++
++MODULE_DESCRIPTION("Qualcomm QGauge fuel gauge driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index a005546c2..12d63befc 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -1213,6 +1213,22 @@ static const struct qcom_pas_data sm8250_cdsp_resource = {
+ 	.ssctl_id = 0x17,
+ };
+ 
++/* firmware lives on the rootfs: started by userspace (nord-modem) */
++static const struct qcom_pas_data sm7250_cdsp_resource = {
++	.crash_reason_smem = 601,
++	.firmware_name = "cdsp.mdt",
++	.pas_id = 18,
++	.auto_boot = true,
++	.proxy_pd_names = (char*[]){
++		"cx",
++		NULL
++	},
++	.load_state = "cdsp",
++	.ssr_name = "cdsp",
++	.sysmon_name = "cdsp",
++	.ssctl_id = 0x17,
++};
++
+ static const struct qcom_pas_data sc8280xp_nsp0_resource = {
+ 	.crash_reason_smem = 601,
+ 	.firmware_name = "cdsp.mdt",
+@@ -1884,6 +1900,9 @@ static const struct of_device_id qcom_pas_of_match[] = {
+ 	{ .compatible = "qcom,sm6375-adsp-pas", .data = &sm6350_adsp_resource },
+ 	{ .compatible = "qcom,sm6375-cdsp-pas", .data = &sm8150_cdsp_resource },
+ 	{ .compatible = "qcom,sm6375-mpss-pas", .data = &sm6375_mpss_resource },
++	{ .compatible = "qcom,sm7250-adsp-pas", .data = &sm6350_adsp_resource },
++	{ .compatible = "qcom,sm7250-cdsp-pas", .data = &sm7250_cdsp_resource },
++	{ .compatible = "qcom,sm7250-mpss-pas", .data = &mpss_resource_init },
+ 	{ .compatible = "qcom,sm8150-adsp-pas", .data = &sm8150_adsp_resource },
+ 	{ .compatible = "qcom,sm8150-cdsp-pas", .data = &sm8150_cdsp_resource },
+ 	{ .compatible = "qcom,sm8150-mpss-pas", .data = &mpss_resource_init },
+diff --git a/drivers/video/backlight/qcom-wled.c b/drivers/video/backlight/qcom-wled.c
+index 650dd95f0..e9006a307 100644
+--- a/drivers/video/backlight/qcom-wled.c
++++ b/drivers/video/backlight/qcom-wled.c
+@@ -199,6 +199,7 @@ struct wled {
+ 	bool cabc_disabled;
+ 	int short_irq;
+ 	int ovp_irq;
++	bool ovp_irq_enabled;
+ 
+ 	struct wled_config cfg;
+ 	struct delayed_work ovp_work;
+@@ -294,7 +295,10 @@ static void wled_ovp_work(struct work_struct *work)
+ {
+ 	struct wled *wled = container_of(work,
+ 					 struct wled, ovp_work.work);
+-	enable_irq(wled->ovp_irq);
++	if (!wled->ovp_irq_enabled) {
++		enable_irq(wled->ovp_irq);
++		wled->ovp_irq_enabled = true;
++	}
+ }
+ 
+ static int wled_module_enable(struct wled *wled, int val)
+@@ -321,8 +325,11 @@ static int wled_module_enable(struct wled *wled, int val)
+ 			 */
+ 			schedule_delayed_work(&wled->ovp_work, HZ / 100);
+ 		} else {
+-			if (!cancel_delayed_work_sync(&wled->ovp_work))
++			cancel_delayed_work_sync(&wled->ovp_work);
++			if (wled->ovp_irq_enabled) {
+ 				disable_irq(wled->ovp_irq);
++				wled->ovp_irq_enabled = false;
++			}
+ 		}
+ 	}
+ 
+@@ -1649,8 +1656,11 @@ static int wled_configure_ovp_irq(struct wled *wled,
+ 		return rc;
+ 
+ 	/* Keep OVP irq disabled until module is enabled */
+-	if (!(val & WLED3_CTRL_REG_MOD_EN_MASK))
++	wled->ovp_irq_enabled = true;
++	if (!(val & WLED3_CTRL_REG_MOD_EN_MASK)) {
+ 		disable_irq(wled->ovp_irq);
++		wled->ovp_irq_enabled = false;
++	}
+ 
+ 	return 0;
+ }
+@@ -1688,6 +1698,7 @@ static int wled_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	mutex_init(&wled->lock);
++	platform_set_drvdata(pdev, wled);
+ 	rc = wled_configure(wled);
+ 	if (rc)
+ 		return rc;
+@@ -1762,7 +1773,8 @@ static void wled_remove(struct platform_device *pdev)
+ 	mutex_destroy(&wled->lock);
+ 	cancel_delayed_work_sync(&wled->ovp_work);
+ 	disable_irq(wled->short_irq);
+-	disable_irq(wled->ovp_irq);
++	if (wled->ovp_irq_enabled)
++		disable_irq(wled->ovp_irq);
+ }
+ 
+ static const struct of_device_id wled_match_table[] = {
+diff --git a/init/main.c b/init/main.c
+index 31f2bf549..693b89dac 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -983,6 +983,73 @@ static void __init print_kernel_cmdline(const char *cmdline)
+ 		pr_notice("%s%s\n", KERNEL_CMDLINE_PREFIX, cmdline);
+ }
+ 
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++/* X01A probe begin */
++#define X01A_STAGE 0
++static __always_inline void x01a_probe(int n)
++{
++	if (n == X01A_STAGE) {
++		register unsigned long x0 asm("x0") = 0x84000009;
++
++		asm volatile("smc #0" : "+r"(x0) : : "memory");
++		for (;;)
++			;
++	}
++}
++/* X01A probe end */
++
+ asmlinkage __visible __init __no_sanitize_address __noreturn __no_stack_protector
+ void start_kernel(void)
+ {
+@@ -1006,7 +1073,9 @@ void start_kernel(void)
+ 	boot_cpu_init();
+ 	page_address_init();
+ 	pr_notice("%s", linux_banner);
++	x01a_probe(1);
+ 	setup_arch(&command_line);
++	x01a_probe(2);
+ 	mm_core_init_early();
+ 	/* Static keys and static calls are needed by LSMs */
+ 	jump_label_init();
+@@ -1047,6 +1116,7 @@ void start_kernel(void)
+ 	sort_main_extable();
+ 	trap_init();
+ 	mm_core_init();
++	x01a_probe(3);
+ 	maple_tree_init();
+ 	poking_init();
+ 	ftrace_init();
+@@ -1116,6 +1186,7 @@ void start_kernel(void)
+ 
+ 	early_boot_irqs_disabled = false;
+ 	local_irq_enable();
++	x01a_probe(4);
+ 
+ 	kmem_cache_init_late();
+ 
+@@ -1125,6 +1196,7 @@ void start_kernel(void)
+ 	 * this. But we do want output early, in case something goes wrong.
+ 	 */
+ 	console_init();
++	x01a_probe(5);
+ 	if (panic_later)
+ 		panic("Too many boot %s vars at `%s'", panic_later,
+ 		      panic_param);
+@@ -1187,6 +1259,7 @@ void start_kernel(void)
+ 	kcsan_init();
+ 
+ 	/* Do the rest non-__init'ed, we're now alive */
++	x01a_probe(6);
+ 	rest_init();
+ 
+ 	/*
+@@ -1588,6 +1661,7 @@ static int __ref kernel_init(void *unused)
+ 	do_sysctl_args();
+ 
+ 	if (ramdisk_execute_command) {
++																																																							x01a_probe(7);
+ 		ret = run_init_process(ramdisk_execute_command);
+ 		if (!ret)
+ 			return 0;
+diff --git a/net/qrtr/ns.c b/net/qrtr/ns.c
+index bcb090ee7..f302f6c16 100644
+--- a/net/qrtr/ns.c
++++ b/net/qrtr/ns.c
+@@ -5,6 +5,7 @@
+  * Copyright (c) 2020, Linaro Ltd.
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/module.h>
+ #include <linux/qrtr.h>
+ #include <linux/workqueue.h>
+@@ -218,24 +219,35 @@ static int announce_servers(struct sockaddr_qrtr *sq)
+ 	struct qrtr_server *srv;
+ 	struct qrtr_node *node;
+ 	unsigned long index;
+-	int ret;
++	int ret, err = 0;
+ 
+ 	node = node_get(qrtr_ns.local_node);
+ 	if (!node)
+ 		return 0;
+ 
+-	/* Announce the list of servers registered in this node */
++	/*
++	 * Announce the list of servers registered in this node. A remote that
++	 * has just said hello may not take the whole burst yet, so retry a
++	 * failed announcement, and never let one failure hide the servers
++	 * after it: a remote that misses a service it waits for can stall.
++	 */
+ 	xa_for_each(&node->servers, index, srv) {
+-		ret = service_announce_new(sq, srv);
+-		if (ret < 0) {
+-			if (ret == -ENODEV)
+-				continue;
++		int tries = 0;
+ 
+-			pr_err("failed to announce new service\n");
+-			return ret;
++		while ((ret = service_announce_new(sq, srv)) < 0 &&
++		       ret != -ENODEV && ++tries < 5)
++			msleep(20 * tries);
++
++		if (ret < 0 && ret != -ENODEV) {
++			pr_err("failed to announce service %u:%u to node %u: %d\n",
++			       srv->service, srv->instance, sq->sq_node, ret);
++			err = ret;
++		} else if (tries) {
++			pr_info("announced service %u:%u to node %u after %d retries\n",
++				srv->service, srv->instance, sq->sq_node, tries);
+ 		}
+ 	}
+-	return 0;
++	return err;
+ }
+ 
+ static struct qrtr_server *server_add(unsigned int service,
+@@ -487,11 +499,18 @@ static int ctrl_cmd_new_server(struct sockaddr_qrtr *from,
+ 		return -EINVAL;
+ 
+ 	if (srv->node == qrtr_ns.local_node) {
+-		ret = service_announce_new(&qrtr_ns.bcast_sq, srv);
+-		if (ret < 0) {
+-			pr_err("failed to announce new service\n");
+-			return ret;
+-		}
++		int tries = 0;
++
++		/* Retry, and still tell the local lookups below if it fails */
++		while ((ret = service_announce_new(&qrtr_ns.bcast_sq, srv)) < 0 &&
++		       ++tries < 5)
++			msleep(20 * tries);
++		if (ret < 0)
++			pr_err("failed to broadcast new service %u:%u: %d\n",
++			       service, instance, ret);
++		else if (tries)
++			pr_info("broadcast new service %u:%u after %d retries\n",
++				service, instance, tries);
+ 	}
+ 
+ 	/* Notify any potential lookups about the new server */

@@ -1,0 +1,15 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+Патчи в patches/ и файлы платы в этом репозитории добавляют поддержку
+BALMUDA X01A / A101BM (SM7250) в ядро Linux и распространяются по GPL-2.0-only,
+как и само ядро. Полный текст лицензии — в файле COPYING.
+
+Отдельно: device tree файлы (arch/arm64/boot/dts/qcom/*mizuki04*, x01a-audio.dtsi)
+имеют SPDX-заголовок BSD-3-Clause, как принято в arch/arm64/boot/dts/qcom у
+mainline; их текст распространяется по BSD-3-Clause.
+
+Код, полученный из открытых исходников Qualcomm для этого чипсета (clk, interconnect,
+pinctrl и часть драйверов), несёт SPDX GPL-2.0-only и копирайты The Linux Foundation.
+Подробности по каждому файлу — в PROVENANCE.md.
+
+Прошивки (firmware), образы и бинарные файлы в репозиторий не входят.

@@ -1,0 +1,6 @@
+linux/
+out/
+*.tar
+*.img
+*.dtb
+*.dtbo
