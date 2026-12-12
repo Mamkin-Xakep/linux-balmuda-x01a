@@ -61,15 +61,24 @@ for p in "$HERE"/patches/*.patch; do
 done
 
 # --- 3. конфигурация --------------------------------------------------------
+# Match r22's user-space link probe without changing kernel compiler flags.
+export USERCFLAGS=-nostdinc
+export MAKEFILES="$HERE/tools/r22-version.mk" KBUILD_BUILD_VERSION=65
+export KBUILD_BUILD_TIMESTAMP='Thu Dec  3 15:54:38 UTC 2026'
+export KBUILD_BUILD_USER=root KBUILD_BUILD_HOST=balmuda-playground
 mkdir -p "$OBJ"
 cp "$HERE/config-balmuda-x01a.aarch64" "$OBJ/.config"
 make -s -C "$SRC" O="$OBJ" ARCH=arm64 CROSS_COMPILE="$CROSS" olddefconfig
+cmp "$HERE/config-balmuda-x01a.aarch64" "$OBJ/.config" ||
+	die "конфиг отличается от r22; проверьте версии GCC и Binutils"
 
 # --- 4. сборка --------------------------------------------------------------
 rm -f "$OBJ/arch/arm64/boot/dts/$DTS_NAME.dtb"
 say "собираю Image, модули и DTB ($JOBS потоков)"
 make -C "$SRC" O="$OBJ" ARCH=arm64 CROSS_COMPILE="$CROSS" -j"$JOBS" \
 	DTC_FLAGS=-@ Image modules "$DTS_NAME.dtb"
+"$SRC/scripts/extract-ikconfig" "$OBJ/arch/arm64/boot/Image" |
+	cmp "$HERE/config-balmuda-x01a.aarch64" - || die "встроенный конфиг отличается от r22"
 
 # --- 5. упаковка ------------------------------------------------------------
 rm -rf "$STAGE"

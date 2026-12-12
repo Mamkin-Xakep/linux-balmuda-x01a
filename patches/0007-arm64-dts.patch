@@ -1110,7 +1110,6 @@ index 000000000..14bc531c9
 +};
 diff --git a/arch/arm64/boot/dts/qcom/sm7250-kc-mizuki04.dts b/arch/arm64/boot/dts/qcom/sm7250-kc-mizuki04.dts
 new file mode 100644
-index 000000000..5d1d05c33
 --- /dev/null
 +++ b/arch/arm64/boot/dts/qcom/sm7250-kc-mizuki04.dts
 @@ -0,0 +1,1305 @@
@@ -2418,7 +2417,7 @@ index 000000000..5d1d05c33
 +
 +#include "sm7250-kc-mizuki04-x01a.dtsi"
 +
-+#include "x01a-audio.dtsi"
++/* Experimental x01a-audio.dtsi is not part of the boot-tested DTB. */
 diff --git a/arch/arm64/boot/dts/qcom/sm7250-oneplus-avicii.dts b/arch/arm64/boot/dts/qcom/sm7250-oneplus-avicii.dts
 new file mode 100644
 index 000000000..0cdad894d
